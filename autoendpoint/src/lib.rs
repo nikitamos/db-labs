@@ -1,10 +1,10 @@
-use std::{borrow::Cow, option};
+use std::borrow::Cow;
 
 use proc_macro2::{Ident, Span, TokenStream};
-use quote::{ToTokens, format_ident, quote};
+use quote::{ToTokens, quote};
 use syn::{
-    AngleBracketedGenericArguments, Attribute, Error, FnArg, ItemTrait, LitStr, Meta, Pat, Path,
-    PathSegment, ReceiverKind, Token, TraitItemFn, Type, TypePath, parse_macro_input, parse_quote,
+    Attribute, Error, FnArg, ItemTrait, LitStr, Meta, Pat, Path,
+    PathSegment, ReceiverKind, Token, TraitItemFn, Type, TypePath, parse_macro_input,
     punctuated::Punctuated, spanned::Spanned,
 };
 
@@ -25,12 +25,13 @@ pub fn endpoints(
     let options = parse_macro_input!(attr as EndpointOptions);
     let mut target_trait = parse_macro_input!(item as ItemTrait);
 
+    let trait_ident = target_trait.ident.clone();
     let mut functions = Vec::new();
     let mut routes = Vec::new();
     for item in &mut target_trait.items {
         match item {
             syn::TraitItem::Fn(fn_item) => {
-                let handler_fn = match process_fn(fn_item, options.clone()) {
+                let handler_fn = match process_fn(fn_item, options.clone(), &trait_ident) {
                     Ok(Some(f)) => f,
                     Ok(None) => continue,
                     Err(e) => return e.to_compile_error().into(),
@@ -42,24 +43,29 @@ pub fn endpoints(
         }
     }
 
-    let trait_ident = &target_trait.ident;
     let struct_name = Ident::new(&format!("{}Endpoints", trait_ident), Span::call_site());
+    let marker_name = Ident::new(&format!("{}Repository", trait_ident), Span::call_site());
     let router = options.router();
 
     let new_struct = quote! {
         #target_trait
 
-        #[derive(Default)]
-        pub struct #struct_name<Repo: #trait_ident>(core::marker::PhantomData<Repo>);
+        /// Lifetime-free name of the repository family used by these endpoints.
+        ///
+        /// The concrete repository is `<SqlxUnitOfWork as HasRepository<Self>>::Repo`
+        /// and borrows the request transaction.
+        pub struct #marker_name;
 
-        impl <Repo: #trait_ident> #struct_name<Repo> {
+        pub struct #struct_name;
+
+        impl #struct_name {
             #(#functions)*
 
             pub fn routes<State>() -> #router<State>
             where
                 State : std::clone::Clone + std::marker::Send
                       + std::marker::Sync + 'static,
-                Repo : axum::extract::FromRef<State>,
+                crate::uow::SqlxUnitOfWork: axum::extract::FromRequestParts<State>,
                 crate::features::auth::jwt::JwtAuthState: axum::extract::FromRef<State>
             {
                 #router::new()
@@ -76,9 +82,11 @@ pub fn endpoints(
 fn process_fn(
     fn_item: &mut TraitItemFn,
     default_options: EndpointOptions,
+    trait_ident: &Ident,
 ) -> syn::Result<Option<ParsedEndpoint>> {
     let fn_span = fn_item.sig.ident.span();
     let fn_name = &fn_item.sig.ident;
+    let marker_name = Ident::new(&format!("{}Repository", trait_ident), Span::call_site());
 
     let Some(attr) = extract_attribute(&mut fn_item.attrs, "endpoint") else {
         return Ok(None); // Endpoint should not be created
@@ -156,13 +164,16 @@ fn process_fn(
     let body = quote! {
         pub async fn #fn_name
         (
-            axum::extract::State(repo): axum::extract::State<Repo>,
+            mut uow: crate::uow::SqlxUnitOfWork,
             #(#endpoint_args),*
         ) -> Result<#ok_type, #error_type>
         {
-            Ok(#ok_type ::from(
+            let result = {
+                let mut repo = <crate::uow::SqlxUnitOfWork as crate::uow::HasRepository<#marker_name>>::repo(&mut uow);
                 repo.#fn_name(#(#endpoint_arg_names),*)#t_await?
-            ))
+            };
+            <crate::uow::SqlxUnitOfWork as crate::uow::UnitOfWork>::commit(uow).await?;
+            Ok(#ok_type ::from(result))
         }
     };
     let route = if is_api_router {

@@ -21,16 +21,7 @@ use tracing::{error, warn};
 
 use crate::{
     config::AppConfig,
-    features::{
-        auth::{jwt::JwtAuthState, service::SqlxAuthService},
-        category::service::SqlxCategoryService,
-        discussion::service::SqlxDiscussionService,
-        maintenance::HealthStatus,
-        project::service::SqlxProjectService,
-        status::service::SqlxStatusService,
-        task::service::SqlxTaskService,
-        user::service::SqlxUserService,
-    },
+    features::{auth::jwt::JwtAuthState, maintenance::HealthStatus},
 };
 
 /// Temporary actor id until JWT extraction supplies the authenticated user.
@@ -53,13 +44,6 @@ pub mod features {
 #[derive(Clone, FromRef)]
 pub struct AppState {
     pub db: Pool<Postgres>,
-    pub category: SqlxCategoryService,
-    pub discussion: SqlxDiscussionService,
-    pub project: SqlxProjectService,
-    pub status: SqlxStatusService,
-    pub task: SqlxTaskService,
-    pub user: SqlxUserService,
-    pub auth: SqlxAuthService,
     pub health: Arc<Mutex<HealthStatus>>,
     pub auth_state: JwtAuthState,
 }
@@ -99,7 +83,6 @@ impl AppState {
             )
             .await
             .unwrap();
-        let user = SqlxUserService::new(pool.clone());
         let secret: &[u8];
         if let Some(ref s) = cfg.jwt_secret {
             secret = s.as_bytes();
@@ -109,16 +92,9 @@ impl AppState {
         }
         let auth_state = JwtAuthState::from_secret(secret);
         Self {
-            category: SqlxCategoryService::new(pool.clone()),
-            discussion: SqlxDiscussionService::new(pool.clone()),
-            project: SqlxProjectService::new(pool.clone()),
-            status: SqlxStatusService::new(pool.clone()),
-            task: SqlxTaskService::new(pool.clone()),
-            auth: SqlxAuthService::new(pool.clone(), user.clone(), auth_state.clone()),
-            user,
             health: Arc::new(Default::default()),
             db: pool,
-            auth_state: auth_state,
+            auth_state,
         }
     }
 
@@ -334,3 +310,123 @@ macro_rules! with {
 }
 
 pub mod extract;
+
+pub mod uow {
+    use axum::extract::{FromRef, FromRequestParts};
+    use axum::http::request::Parts;
+    use sqlx::{PgPool, Postgres, Transaction};
+
+    use crate::features::auth::{UserId, jwt::JwtAuthState};
+    use crate::{HttpError, Result};
+
+    pub trait UnitOfWork {
+        async fn abort(self) -> Result<()>;
+        async fn commit(self) -> Result<()>;
+    }
+
+    /// A unit of work that can lend out a repository for the duration of the
+    /// request transaction.
+    ///
+    /// `Marker` selects the repository family; the concrete repository borrows
+    /// the transaction for `'a` (a lending repository).
+    pub trait HasRepository<Marker>: UnitOfWork {
+        type Repo<'a>: Send
+        where
+            Self: 'a;
+
+        fn repo(&mut self) -> Self::Repo<'_>;
+    }
+
+    pub struct SqlxUnitOfWork {
+        tx: Transaction<'static, Postgres>,
+        jwt_state: JwtAuthState,
+    }
+
+    impl SqlxUnitOfWork {
+        /// Starts a transaction and installs the per-transaction actor table.
+        pub async fn begin(
+            pool: &PgPool,
+            actor_id: i32,
+            jwt_state: JwtAuthState,
+        ) -> Result<Self> {
+            let mut tx = pool.begin().await?;
+            init_request(&mut tx, actor_id).await?;
+            Ok(Self { tx, jwt_state })
+        }
+
+        pub fn jwt_state(&self) -> &JwtAuthState {
+            &self.jwt_state
+        }
+
+        /// Direct access to the request transaction (used by ad-hoc reports).
+        pub fn transaction(&mut self) -> &mut Transaction<'static, Postgres> {
+            &mut self.tx
+        }
+    }
+
+    impl UnitOfWork for SqlxUnitOfWork {
+        async fn abort(self) -> Result<()> {
+            self.tx.rollback().await?;
+            Ok(())
+        }
+
+        async fn commit(self) -> Result<()> {
+            self.tx.commit().await?;
+            Ok(())
+        }
+    }
+
+    // The unit of work is a plain extractor (it inspects the request for the
+    // token and starts a transaction), so it contributes nothing to the
+    // generated OpenAPI description.
+    impl aide::OperationInput for SqlxUnitOfWork {}
+
+    /// Creates the transaction-local table that DB functions can consult for
+    /// the authenticated user. It is dropped when the transaction commits.
+    async fn init_request(tx: &mut Transaction<'static, Postgres>, actor_id: i32) -> Result<()> {
+        sqlx::query(
+            "CREATE TEMP TABLE IF NOT EXISTS request_actor (\
+                 user_id integer NOT NULL\
+             ) ON COMMIT DROP",
+        )
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query("TRUNCATE request_actor")
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("INSERT INTO request_actor (user_id) VALUES ($1)")
+            .bind(actor_id)
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
+
+    impl<S> FromRequestParts<S> for SqlxUnitOfWork
+    where
+        S: Send + Sync,
+        PgPool: FromRef<S>,
+        JwtAuthState: FromRef<S>,
+    {
+        type Rejection = HttpError;
+
+        async fn from_request_parts(
+            parts: &mut Parts,
+            state: &S,
+        ) -> std::result::Result<Self, Self::Rejection> {
+            // Auth routes have no `UserId` extractor; they run as the bootstrap
+            // actor. Every other route still enforces the token through its own
+            // `UserId` argument.
+            let actor_id = UserId::<i32>::from_request_parts(parts, state)
+                .await
+                .map(|UserId(id)| id)
+                .unwrap_or(crate::ACTOR_ID);
+            let pool = PgPool::from_ref(state);
+            let jwt_state = JwtAuthState::from_ref(state);
+            Self::begin(&pool, actor_id, jwt_state)
+                .await
+                .map_err(Into::into)
+        }
+    }
+}
+
+pub mod db;

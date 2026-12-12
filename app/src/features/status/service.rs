@@ -1,38 +1,38 @@
 use super::{CreateStatusDto, UpdateStatusDto};
 use crate::{entities::{Page, PageRequest, status::Status}, extract::WithRejection, features::auth::UserId};
+use crate::uow::{HasRepository, SqlxUnitOfWork};
 use aide::axum::routing::{delete_with as delete, post_with as post, get_with as get};
 use axum::extract::{Json, Path, Query};
-use sqlx::PgPool;
 
 type Unit = ();
 
 #[autoendpoint::endpoints(error=crate::HttpError, router=aide::axum::ApiRouter, method=get, tag="status")]
 #[async_trait::async_trait]
-pub trait StatusService: Clone + Send + Sync + 'static {
+pub trait StatusService {
     #[endpoint(ok=Json::<Status>,path="/{id}")]
     async fn get_by_id(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] id: i32,
     ) -> crate::Result<Status>;
 
     #[endpoint(ok=Json::<Page::<Status>>,path="/")]
     async fn get_list(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Query)] pagination: PageRequest,
     ) -> crate::Result<Page<Status>>;
 
     #[endpoint(ok=Json::<Status>,path="/",method=post)]
     async fn create_status(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(WithRejection<Json>)] body: CreateStatusDto,
     ) -> crate::Result<Status>;
 
     #[endpoint(ok=Json::<Status>,path="/{id}",method=post)]
     async fn update_status(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] id: i32,
         #[extract(WithRejection<Json>)] body: UpdateStatusDto,
@@ -40,26 +40,33 @@ pub trait StatusService: Clone + Send + Sync + 'static {
 
     #[endpoint(ok=Unit,path="/{id}",method=delete)]
     async fn delete_status(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] id: i32,
     ) -> crate::Result<()>;
 }
 
-#[derive(Debug, Clone)]
-pub struct SqlxStatusService {
-    pool: PgPool,
+pub struct SqlxStatusService<'a> {
+    tx: &'a mut sqlx::Transaction<'static, sqlx::Postgres>,
 }
 
-impl SqlxStatusService {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+impl<'a> SqlxStatusService<'a> {
+    pub fn new(tx: &'a mut sqlx::Transaction<'static, sqlx::Postgres>) -> Self {
+        Self { tx }
+    }
+}
+
+impl HasRepository<StatusServiceRepository> for SqlxUnitOfWork {
+    type Repo<'a> = SqlxStatusService<'a>;
+
+    fn repo(&mut self) -> Self::Repo<'_> {
+        SqlxStatusService::new(self.transaction())
     }
 }
 
 #[async_trait::async_trait]
-impl StatusService for SqlxStatusService {
-    async fn get_by_id(&self, actor_id: i32, id: i32) -> crate::Result<Status> {
+impl StatusService for SqlxStatusService<'_> {
+    async fn get_by_id(&mut self, actor_id: i32, id: i32) -> crate::Result<Status> {
         Ok(sqlx::query_as!(
             Status,
             r#"
@@ -74,11 +81,11 @@ impl StatusService for SqlxStatusService {
             actor_id,
             id
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **self.tx)
         .await?)
     }
 
-    async fn get_list(&self, actor_id: i32, pagination: PageRequest) -> crate::Result<Page<Status>> {
+    async fn get_list(&mut self, actor_id: i32, pagination: PageRequest) -> crate::Result<Page<Status>> {
         let mut items = sqlx::query_as!(
             Status,
             r#"
@@ -92,7 +99,7 @@ impl StatusService for SqlxStatusService {
             "#,
             actor_id
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut **self.tx)
         .await?;
 
         items.retain(|status| status.id.unwrap_or_default() > pagination.offset);
@@ -106,7 +113,7 @@ impl StatusService for SqlxStatusService {
         }
     }
 
-    async fn create_status(&self, actor_id: i32, body: CreateStatusDto) -> crate::Result<Status> {
+    async fn create_status(&mut self, actor_id: i32, body: CreateStatusDto) -> crate::Result<Status> {
         Ok(sqlx::query_as!(
             Status,
             r#"
@@ -124,11 +131,11 @@ impl StatusService for SqlxStatusService {
             body.ready,
             body.pending
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **self.tx)
         .await?)
     }
 
-    async fn update_status(&self, actor_id: i32, id: i32, body: UpdateStatusDto) -> crate::Result<Status> {
+    async fn update_status(&mut self, actor_id: i32, id: i32, body: UpdateStatusDto) -> crate::Result<Status> {
         Ok(sqlx::query_as!(
             Status,
             r#"
@@ -147,17 +154,17 @@ impl StatusService for SqlxStatusService {
             body.pending,
             id
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **self.tx)
         .await?)
     }
 
-    async fn delete_status(&self, actor_id: i32, id: i32) -> crate::Result<()> {
+    async fn delete_status(&mut self, actor_id: i32, id: i32) -> crate::Result<()> {
         let affected = sqlx::query_scalar!(
             r#"SELECT delete_status($1, $2) AS "affected!""#,
             actor_id,
             id
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **self.tx)
         .await?;
         if affected == 0 {
             tracing::warn!("attempt to remove non-existent status");

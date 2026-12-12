@@ -9,27 +9,27 @@ use crate::{
     },
     extract::WithRejection,
 };
+use crate::uow::{HasRepository, SqlxUnitOfWork};
 use aide::axum::routing::{delete_with as delete, get_with as get, post_with as post};
 use axum::extract::{Json, Path, Query};
 use chrono::DateTime;
 use sqlx::PgExecutor;
-use sqlx::PgPool;
 
 type Unit = ();
 
 #[autoendpoint::endpoints(error=crate::HttpError, router=aide::axum::ApiRouter,method=get, tag="project")]
 #[async_trait::async_trait]
-pub trait ProjectService: Clone + Send + Sync + 'static {
+pub trait ProjectService {
     #[endpoint(ok=Json::<Project>,path="/{id}")]
     async fn get_by_id(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] id: i32,
     ) -> crate::Result<Project>;
 
     #[endpoint(ok=Json::<Page::<Task>>,path="/{id}/tasks")]
     async fn project_tasks(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] id: i32,
         #[extract(Query)] pagination: PageRequest,
@@ -37,21 +37,21 @@ pub trait ProjectService: Clone + Send + Sync + 'static {
 
     #[endpoint(ok=Json::<Page::<Project>>,path="/")]
     async fn get_list(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Query)] pagination: PageRequest,
     ) -> crate::Result<Page<Project>>;
 
     #[endpoint(ok=Json::<Project>,path="/",method=post)]
     async fn create_project(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(WithRejection<Json>)] body: CreateProjectDto,
     ) -> crate::Result<Project>;
 
     #[endpoint(ok=Json::<Project>,path="/{id}",method=post)]
     async fn update_project(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] id: i32,
         #[extract(WithRejection<Json>)] body: UpdateProjectDto,
@@ -59,7 +59,7 @@ pub trait ProjectService: Clone + Send + Sync + 'static {
 
     #[endpoint(ok=Unit,path="/{id}/member",method=post)]
     async fn add_member(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] id: i32,
         #[extract(WithRejection<Json>)] member: AddMemberDro,
@@ -67,45 +67,52 @@ pub trait ProjectService: Clone + Send + Sync + 'static {
 
     #[endpoint(ok=Unit,path="/{id}",method=delete)]
     async fn delete_project(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] id: i32,
     ) -> crate::Result<()>;
 
     #[endpoint(ok=Unit,path="/{project_id}/member/{user_id}",method=delete)]
     async fn remove_member(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] dto: RemoveMemberDto,
     ) -> crate::Result<()>;
 
     async fn get_role(
-        &self,
+        &mut self,
         actor_id: i32,
         project_id: i32,
         user_id: i32,
     ) -> crate::Result<Option<ProjectRole>>;
 }
 
-#[derive(Clone)]
-pub struct SqlxProjectService {
-    pool: PgPool,
+pub struct SqlxProjectService<'a> {
+    tx: &'a mut sqlx::Transaction<'static, sqlx::Postgres>,
 }
 
-impl SqlxProjectService {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+impl<'a> SqlxProjectService<'a> {
+    pub fn new(tx: &'a mut sqlx::Transaction<'static, sqlx::Postgres>) -> Self {
+        Self { tx }
+    }
+}
+
+impl HasRepository<ProjectServiceRepository> for SqlxUnitOfWork {
+    type Repo<'a> = SqlxProjectService<'a>;
+
+    fn repo(&mut self) -> Self::Repo<'_> {
+        SqlxProjectService::new(self.transaction())
     }
 }
 
 #[async_trait::async_trait]
-impl ProjectService for SqlxProjectService {
-    async fn get_by_id(&self, actor_id: i32, id: i32) -> crate::Result<Project> {
-        Ok(Self::fetch_full(&self.pool, actor_id, id).await?)
+impl ProjectService for SqlxProjectService<'_> {
+    async fn get_by_id(&mut self, actor_id: i32, id: i32) -> crate::Result<Project> {
+        Ok(Self::fetch_full(&mut **self.tx, actor_id, id).await?)
     }
 
     async fn project_tasks(
-        &self,
+        &mut self,
         actor_id: i32,
         id: i32,
         pagination: PageRequest,
@@ -126,7 +133,7 @@ impl ProjectService for SqlxProjectService {
             actor_id,
             id
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut **self.tx)
         .await?;
 
         items.retain(|task| task.id.unwrap_or_default() > pagination.offset);
@@ -141,7 +148,7 @@ impl ProjectService for SqlxProjectService {
     }
 
     async fn get_list(
-        &self,
+        &mut self,
         actor_id: i32,
         pagination: PageRequest,
     ) -> crate::Result<Page<Project>> {
@@ -161,7 +168,7 @@ impl ProjectService for SqlxProjectService {
             "#,
             actor_id
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut **self.tx)
         .await?;
 
         items.retain(|project| project.id.unwrap_or_default() > pagination.offset);
@@ -179,7 +186,7 @@ impl ProjectService for SqlxProjectService {
     }
 
     async fn create_project(
-        &self,
+        &mut self,
         actor_id: i32,
         CreateProjectDto {
             manager_id,
@@ -189,7 +196,6 @@ impl ProjectService for SqlxProjectService {
             deadline,
         }: CreateProjectDto,
     ) -> crate::Result<Project> {
-        let mut tx = self.pool.begin().await?;
         // TODO: trigger that adds manager to members
         let project_id = sqlx::query_scalar!(
             r#"
@@ -202,15 +208,14 @@ impl ProjectService for SqlxProjectService {
             start_time.naive_utc(),
             deadline.naive_utc()
         )
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **self.tx)
         .await?;
-        let project = Self::fetch_full(&mut *tx, actor_id, project_id).await?;
-        tx.commit().await?;
+        let project = Self::fetch_full(&mut **self.tx, actor_id, project_id).await?;
         Ok(project)
     }
 
     async fn update_project(
-        &self,
+        &mut self,
         actor_id: i32,
         id: i32,
         UpdateProjectDto {
@@ -221,7 +226,6 @@ impl ProjectService for SqlxProjectService {
             deadline,
         }: UpdateProjectDto,
     ) -> crate::Result<Project> {
-        let mut tx = self.pool.begin().await?;
         let _ = sqlx::query_scalar!(
             "SELECT modify_project($1, $2, $3, $4, $5, $6, $7)",
             actor_id,
@@ -232,13 +236,12 @@ impl ProjectService for SqlxProjectService {
             deadline.as_ref().map(DateTime::naive_utc),
             id
         )
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **self.tx)
         .await?;
-        let project = Self::fetch_no_nav(&mut *tx, actor_id, id).await?;
-        tx.commit().await?;
+        let project = Self::fetch_no_nav(&mut **self.tx, actor_id, id).await?;
         Ok(project)
     }
-    async fn add_member(&self, actor_id: i32, id: i32, member: AddMemberDro) -> crate::Result<()> {
+    async fn add_member(&mut self, actor_id: i32, id: i32, member: AddMemberDro) -> crate::Result<()> {
         let _ = sqlx::query!(
             "SELECT write_project_member($1, $2, $3, $4)",
             actor_id,
@@ -246,25 +249,25 @@ impl ProjectService for SqlxProjectService {
             id,
             member.role as ProjectRole
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **self.tx)
         .await?;
         Ok(())
     }
 
-    async fn remove_member(&self, actor_id: i32, dto: RemoveMemberDto) -> crate::Result<()> {
+    async fn remove_member(&mut self, actor_id: i32, dto: RemoveMemberDto) -> crate::Result<()> {
         let _ = sqlx::query_scalar!(
             r#"SELECT delete_project_member($1, $2, $3) AS "affected!""#,
             actor_id,
             dto.project_id,
             dto.user_id
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **self.tx)
         .await?;
         Ok(())
     }
 
     async fn get_role(
-        &self,
+        &mut self,
         actor_id: i32,
         project_id: i32,
         user_id: i32,
@@ -278,18 +281,18 @@ impl ProjectService for SqlxProjectService {
             project_id,
             user_id
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut **self.tx)
         .await?;
         Ok(role)
     }
 
-    async fn delete_project(&self, actor_id: i32, id: i32) -> crate::Result<()> {
+    async fn delete_project(&mut self, actor_id: i32, id: i32) -> crate::Result<()> {
         let affected = sqlx::query_scalar!(
             r#"SELECT delete_project($1, $2) AS "affected!""#,
             actor_id,
             id
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **self.tx)
         .await?;
         if affected == 0 {
             tracing::warn!("attempt to remove non-existent project");
@@ -298,7 +301,7 @@ impl ProjectService for SqlxProjectService {
     }
 }
 
-impl SqlxProjectService {
+impl SqlxProjectService<'_> {
     fn fetch_full<'a>(
         exec: impl PgExecutor<'a> + 'a,
         actor_id: i32,

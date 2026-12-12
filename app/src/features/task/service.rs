@@ -4,40 +4,40 @@ use crate::{
     extract::WithRejection,
     features::{auth::UserId, task::DependencyDto},
 };
+use crate::uow::{HasRepository, SqlxUnitOfWork};
 use aide::axum::routing::{delete_with as delete, get_with as get, post_with as post};
 use axum::extract::{Json, Path, Query};
 use chrono::DateTime;
-use sqlx::PgPool;
 
 type Unit = ();
 
 #[autoendpoint::endpoints(error=crate::HttpError, router=aide::axum::ApiRouter, method=get, tag="task")]
 #[async_trait::async_trait]
-pub trait TaskService: Clone + Send + Sync + 'static {
+pub trait TaskService {
     #[endpoint(ok=Json::<Task>,path="/{id}")]
     async fn get_by_id(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] id: i32,
     ) -> crate::Result<Task>;
 
     #[endpoint(ok=Json::<Page::<Task>>,path="/")]
     async fn get_list(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Query)] pagination: PageRequest,
     ) -> crate::Result<Page<Task>>;
 
     #[endpoint(ok=Json::<Task>,path="/",method=post)]
     async fn create_task(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(WithRejection<Json>)] body: CreateTaskDto,
     ) -> crate::Result<Task>;
 
     #[endpoint(ok=Json::<Task>,path="/{id}",method=post)]
     async fn update_task(
-        &self,
+        &mut self,
         #[extract(Path)] id: i32,
         #[extract(UserId)] actor_id: i32,
         #[extract(WithRejection<Json>)] body: UpdateTaskDto,
@@ -45,28 +45,28 @@ pub trait TaskService: Clone + Send + Sync + 'static {
 
     #[endpoint(ok=Unit,path="/{id}",method=delete)]
     async fn delete_task(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] id: i32,
     ) -> crate::Result<Unit>;
 
     #[endpoint(ok=Unit, path="/{dependent}/dep/{dependency}", method=post)]
     async fn add_dependency(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] dep: DependencyDto,
     ) -> crate::Result<()>;
 
     #[endpoint(ok=Unit, path="/{dependent}/dep/{dependency}", method=delete)]
     async fn remove_dependency(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] dep: DependencyDto,
     ) -> crate::Result<()>;
 
     #[endpoint(ok=Unit,path="/{task_id}/categories/add",method=post)]
     async fn add_to_categories(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] task_id: i32,
         #[extract(WithRejection<Json>)] categories: Vec<i32>,
@@ -74,7 +74,7 @@ pub trait TaskService: Clone + Send + Sync + 'static {
 
     #[endpoint(ok=Unit,path="/{task_id}/categories/delete",method=post)]
     async fn remove_from_categories(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] task_id: i32,
         #[extract(WithRejection<Json>)] categories: Vec<i32>,
@@ -82,27 +82,34 @@ pub trait TaskService: Clone + Send + Sync + 'static {
 
     #[endpoint(ok=Json::<Page::<Task>>,path="/by_category/{category}")]
     async fn find_by_category(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] category: i32,
         #[extract(Query)] page: PageRequest,
     ) -> crate::Result<Page<Task>>;
 }
 
-#[derive(Clone, Debug)]
-pub struct SqlxTaskService {
-    pool: PgPool,
+pub struct SqlxTaskService<'a> {
+    tx: &'a mut sqlx::Transaction<'static, sqlx::Postgres>,
 }
 
-impl SqlxTaskService {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+impl<'a> SqlxTaskService<'a> {
+    pub fn new(tx: &'a mut sqlx::Transaction<'static, sqlx::Postgres>) -> Self {
+        Self { tx }
+    }
+}
+
+impl HasRepository<TaskServiceRepository> for SqlxUnitOfWork {
+    type Repo<'a> = SqlxTaskService<'a>;
+
+    fn repo(&mut self) -> Self::Repo<'_> {
+        SqlxTaskService::new(self.transaction())
     }
 }
 
 #[async_trait::async_trait]
-impl TaskService for SqlxTaskService {
-    async fn get_by_id(&self, actor_id: i32, id: i32) -> crate::Result<Task> {
+impl TaskService for SqlxTaskService<'_> {
+    async fn get_by_id(&mut self, actor_id: i32, id: i32) -> crate::Result<Task> {
         Ok(sqlx::query_as!(
             Task,
             r#"
@@ -129,11 +136,11 @@ impl TaskService for SqlxTaskService {
             actor_id,
             id
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **self.tx)
         .await?)
     }
 
-    async fn get_list(&self, actor_id: i32, pagination: PageRequest) -> crate::Result<Page<Task>> {
+    async fn get_list(&mut self, actor_id: i32, pagination: PageRequest) -> crate::Result<Page<Task>> {
         let mut items = sqlx::query_as!(
             Task,
             r#"
@@ -149,7 +156,7 @@ impl TaskService for SqlxTaskService {
             "#,
             actor_id
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut **self.tx)
         .await?;
 
         items.retain(|task| task.id.unwrap_or_default() > pagination.offset);
@@ -163,7 +170,7 @@ impl TaskService for SqlxTaskService {
         }
     }
 
-    async fn create_task(&self, actor_id: i32, body: CreateTaskDto) -> crate::Result<Task> {
+    async fn create_task(&mut self, actor_id: i32, body: CreateTaskDto) -> crate::Result<Task> {
         Ok(sqlx::query_as!(
             Task,
             r#"
@@ -186,12 +193,12 @@ impl TaskService for SqlxTaskService {
             body.assignee_id,
             body.estimated_time
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **self.tx)
         .await?)
     }
 
     async fn update_task(
-        &self,
+        &mut self,
         id: i32,
         actor_id: i32,
         body: UpdateTaskDto,
@@ -218,14 +225,14 @@ impl TaskService for SqlxTaskService {
             body.estimated_time,
             id
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **self.tx)
         .await?)
     }
 
-    async fn delete_task(&self, actor_id: i32, id: i32) -> crate::Result<()> {
+    async fn delete_task(&mut self, actor_id: i32, id: i32) -> crate::Result<()> {
         let affected =
             sqlx::query_scalar!(r#"SELECT delete_task($1, $2) AS "affected!""#, actor_id, id)
-                .fetch_one(&self.pool)
+                .fetch_one(&mut **self.tx)
                 .await?;
         if affected == 0 {
             tracing::warn!("attempt to remove non-existent task");
@@ -234,7 +241,7 @@ impl TaskService for SqlxTaskService {
     }
 
     async fn add_dependency(
-        &self,
+        &mut self,
         actor_id: i32,
         DependencyDto {
             dependent,
@@ -247,13 +254,13 @@ impl TaskService for SqlxTaskService {
             dependent,
             dependency
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **self.tx)
         .await?;
         Ok(())
     }
 
     async fn remove_dependency(
-        &self,
+        &mut self,
         actor_id: i32,
         DependencyDto {
             dependent,
@@ -266,13 +273,13 @@ impl TaskService for SqlxTaskService {
             dependent,
             dependency
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **self.tx)
         .await?;
         Ok(())
     }
 
     async fn add_to_categories(
-        &self,
+        &mut self,
         actor_id: i32,
         task_id: i32,
         categories: Vec<i32>,
@@ -280,7 +287,6 @@ impl TaskService for SqlxTaskService {
         if categories.is_empty() {
             return Ok(());
         }
-        let mut tx = self.pool.begin().await?;
         for category_id in categories {
             let _ = sqlx::query_scalar!(
                 r#"SELECT write_task_category($1, $2, $3) AS "affected!""#,
@@ -288,15 +294,14 @@ impl TaskService for SqlxTaskService {
                 task_id,
                 category_id
             )
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **self.tx)
             .await?;
         }
-        tx.commit().await?;
         Ok(())
     }
 
     async fn remove_from_categories(
-        &self,
+        &mut self,
         actor_id: i32,
         task_id: i32,
         categories: Vec<i32>,
@@ -310,13 +315,13 @@ impl TaskService for SqlxTaskService {
             task_id,
             &categories
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **self.tx)
         .await?;
         Ok(())
     }
 
     async fn find_by_category(
-        &self,
+        &mut self,
         actor_id: i32,
         category: i32,
         page: PageRequest,
@@ -337,7 +342,7 @@ impl TaskService for SqlxTaskService {
             actor_id,
             category
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut **self.tx)
         .await?;
 
         items.retain(|task| task.id.unwrap_or_default() > page.offset);

@@ -3,33 +3,33 @@ use crate::{
     entities::{Page, PageRequest, discussion::DiscussionPost, user::User, Relation},
     extract::WithRejection,
     features::auth::UserId,
+    uow::{HasRepository, SqlxUnitOfWork},
 };
 use aide::axum::routing::{delete_with as delete, get_with as get, post_with as post};
 use axum::extract::{Json, Path, Query};
-use sqlx::PgPool;
 
 type Unit = ();
 
 #[autoendpoint::endpoints(error=crate::HttpError, router=aide::axum::ApiRouter, method=get, tag="discussion")]
 #[async_trait::async_trait]
-pub trait DiscussionService: Send + Sync + Clone + 'static {
+pub trait DiscussionService {
     #[endpoint(ok=Json::<DiscussionPost>,path="/{id}")]
     async fn get_by_id(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] id: i32,
     ) -> crate::Result<DiscussionPost>;
 
     #[endpoint(ok=Json::<DiscussionPost>,path="/",method=post)]
     async fn create_post(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(WithRejection<Json>)] body: CreateDiscussionDto,
     ) -> crate::Result<DiscussionPost>;
 
     #[endpoint(ok=Json::<DiscussionPost>,path="/{id}",method=post)]
     async fn update_post(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] id: i32,
         #[extract(WithRejection<Json>)] body: UpdateDiscussionDto,
@@ -37,14 +37,14 @@ pub trait DiscussionService: Send + Sync + Clone + 'static {
 
     #[endpoint(ok=Unit,path="/{id}",method=delete)]
     async fn delete_post(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] id: i32,
     ) -> crate::Result<()>;
 
     #[endpoint(ok=Json::<Page::<DiscussionPost>>,path="/by_task/{task_id}")]
     async fn fetch_by_task(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] task_id: i32,
         #[extract(Query)] page: PageRequest,
@@ -52,27 +52,34 @@ pub trait DiscussionService: Send + Sync + Clone + 'static {
 
     #[endpoint(ok=Json::<Page::<DiscussionPost>>,path="/by_parent/{parent_id}")]
     async fn fetch_by_parent(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] parent_id: i32,
         #[extract(Query)] page: PageRequest,
     ) -> crate::Result<Page<DiscussionPost>>;
 }
 
-#[derive(Clone)]
-pub struct SqlxDiscussionService {
-    pool: PgPool,
+pub struct SqlxDiscussionService<'a> {
+    tx: &'a mut sqlx::Transaction<'static, sqlx::Postgres>,
 }
 
-impl SqlxDiscussionService {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+impl<'a> SqlxDiscussionService<'a> {
+    pub fn new(tx: &'a mut sqlx::Transaction<'static, sqlx::Postgres>) -> Self {
+        Self { tx }
+    }
+}
+
+impl HasRepository<DiscussionServiceRepository> for SqlxUnitOfWork {
+    type Repo<'a> = SqlxDiscussionService<'a>;
+
+    fn repo(&mut self) -> Self::Repo<'_> {
+        SqlxDiscussionService::new(self.transaction())
     }
 }
 
 #[async_trait::async_trait]
-impl DiscussionService for SqlxDiscussionService {
-    async fn get_by_id(&self, actor_id: i32, id: i32) -> crate::Result<DiscussionPost> {
+impl DiscussionService for SqlxDiscussionService<'_> {
+    async fn get_by_id(&mut self, actor_id: i32, id: i32) -> crate::Result<DiscussionPost> {
         Ok(sqlx::query_as!(
             DiscussionPost,
             r#"
@@ -104,12 +111,12 @@ impl DiscussionService for SqlxDiscussionService {
             actor_id,
             id
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **self.tx)
         .await?)
     }
 
     async fn create_post(
-        &self,
+        &mut self,
         actor_id: i32,
         body: CreateDiscussionDto,
     ) -> crate::Result<DiscussionPost> {
@@ -132,12 +139,12 @@ impl DiscussionService for SqlxDiscussionService {
             body.body,
             body.parent_id
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **self.tx)
         .await?)
     }
 
     async fn update_post(
-        &self,
+        &mut self,
         actor_id: i32,
         id: i32,
         body: UpdateDiscussionDto,
@@ -159,17 +166,17 @@ impl DiscussionService for SqlxDiscussionService {
             body.body,
             id
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **self.tx)
         .await?)
     }
 
-    async fn delete_post(&self, actor_id: i32, id: i32) -> crate::Result<()> {
+    async fn delete_post(&mut self, actor_id: i32, id: i32) -> crate::Result<()> {
         let affected = sqlx::query_scalar!(
             r#"SELECT delete_discussion_post($1, $2) AS "affected!""#,
             actor_id,
             id
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **self.tx)
         .await?;
         if affected == 0 {
             tracing::warn!("attempt to remove non-existent discussion post");
@@ -178,7 +185,7 @@ impl DiscussionService for SqlxDiscussionService {
     }
 
     async fn fetch_by_task(
-        &self,
+        &mut self,
         actor_id: i32,
         task_id: i32,
         page: PageRequest,
@@ -198,7 +205,7 @@ impl DiscussionService for SqlxDiscussionService {
             actor_id,
             task_id
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut **self.tx)
         .await?;
 
         items.retain(|post| post.id.unwrap_or_default() > page.offset);
@@ -213,7 +220,7 @@ impl DiscussionService for SqlxDiscussionService {
     }
 
     async fn fetch_by_parent(
-        &self,
+        &mut self,
         actor_id: i32,
         parent_id: i32,
         page: PageRequest,
@@ -233,7 +240,7 @@ impl DiscussionService for SqlxDiscussionService {
             actor_id,
             parent_id
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut **self.tx)
         .await?;
 
         items.retain(|post| post.id.unwrap_or_default() > page.offset);

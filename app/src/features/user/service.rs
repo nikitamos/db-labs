@@ -1,13 +1,13 @@
 use aide::axum::routing::{delete_with as delete, get_with as get, post_with as post};
 use autoendpoint::endpoints;
-use axum::extract::{FromRef, Json, Path, Query};
-use sqlx::PgPool;
+use axum::extract::{Json, Path, Query};
+use crate::uow::{HasRepository, SqlxUnitOfWork};
 
 use crate::{
     entities::{Page, PageRequest, task::Task, user::User},
     extract::WithRejection,
     features::{
-        auth::{UserId, jwt::JwtAuthState},
+        auth::UserId,
         user::UpdateUserDto,
     },
 };
@@ -16,17 +16,17 @@ type Unit = ();
 
 #[endpoints(error=crate::HttpError, router=aide::axum::ApiRouter, method=get, tag="users")]
 #[async_trait::async_trait]
-pub trait UserService: Clone + Send + Sync + 'static {
+pub trait UserService {
     #[endpoint(path="/identity/{identity}",ok=Json::<User>)]
     async fn get_by_username_or_email(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] identity: String,
     ) -> crate::Result<User>;
 
     #[endpoint(path="/{id}",ok=Json::<User>, method=post)]
     async fn update(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] id: i32,
         #[extract(WithRejection<Json>)] dto: UpdateUserDto,
@@ -34,49 +34,56 @@ pub trait UserService: Clone + Send + Sync + 'static {
 
     #[endpoint(path="/{id}",ok=Unit,method=delete)]
     async fn delete(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] id: i32,
     ) -> crate::Result<()>;
 
     #[endpoint(path = "/",ok=Json::<Page::<User>>)]
     async fn fetch_list(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Query)] page: PageRequest,
     ) -> crate::Result<Page<User>>;
 
     #[endpoint(path="/{id}",ok=Json::<User>)]
     async fn get_by_id(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] id: i32,
     ) -> crate::Result<User>;
 
     #[endpoint(path="/{id}/tasks",ok=Json::<Page<Task>>)]
     async fn get_tasks(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] id: i32,
         #[extract(Query)] pagination: PageRequest
     ) -> crate::Result<Page<Task>>;
 }
 
-#[derive(Debug, Clone)]
-pub struct SqlxUserService {
-    pool: PgPool,
+pub struct SqlxUserService<'a> {
+    tx: &'a mut sqlx::Transaction<'static, sqlx::Postgres>,
 }
 
-impl SqlxUserService {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+impl<'a> SqlxUserService<'a> {
+    pub fn new(tx: &'a mut sqlx::Transaction<'static, sqlx::Postgres>) -> Self {
+        Self { tx }
+    }
+}
+
+impl HasRepository<UserServiceRepository> for SqlxUnitOfWork {
+    type Repo<'a> = SqlxUserService<'a>;
+
+    fn repo(&mut self) -> Self::Repo<'_> {
+        SqlxUserService::new(self.transaction())
     }
 }
 
 #[async_trait::async_trait]
-impl UserService for SqlxUserService {
+impl UserService for SqlxUserService<'_> {
     async fn get_by_username_or_email(
-        &self,
+        &mut self,
         actor_id: i32,
         identity: String,
     ) -> crate::Result<User> {
@@ -96,11 +103,11 @@ impl UserService for SqlxUserService {
             actor_id,
             identity
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **self.tx)
         .await?)
     }
 
-    async fn update(&self, actor_id: i32, id: i32, dto: UpdateUserDto) -> crate::Result<User> {
+    async fn update(&mut self, actor_id: i32, id: i32, dto: UpdateUserDto) -> crate::Result<User> {
         Ok(sqlx::query_as!(
             User,
             r#"
@@ -120,11 +127,11 @@ impl UserService for SqlxUserService {
             dto.bio,
             id
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **self.tx)
         .await?)
     }
 
-    async fn get_by_id(&self, actor_id: i32, id: i32) -> crate::Result<User> {
+    async fn get_by_id(&mut self, actor_id: i32, id: i32) -> crate::Result<User> {
         Ok(sqlx::query_as!(
             User,
             r#"
@@ -141,21 +148,21 @@ impl UserService for SqlxUserService {
             actor_id,
             id
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **self.tx)
         .await?)
     }
 
-    async fn delete(&self, actor_id: i32, id: i32) -> crate::Result<()> {
+    async fn delete(&mut self, actor_id: i32, id: i32) -> crate::Result<()> {
         let affected =
             sqlx::query_scalar!(r#"SELECT delete_user($1, $2) AS "affected!""#, actor_id, id)
-                .fetch_one(&self.pool)
+                .fetch_one(&mut **self.tx)
                 .await?;
         if affected == 0 {
             tracing::warn!("attempt to remove non-existent user");
         }
         Ok(())
     }
-    async fn fetch_list(&self, actor_id: i32, page: PageRequest) -> crate::Result<Page<User>> {
+    async fn fetch_list(&mut self, actor_id: i32, page: PageRequest) -> crate::Result<Page<User>> {
         let mut items = sqlx::query_as!(
             User,
             r#"
@@ -171,7 +178,7 @@ impl UserService for SqlxUserService {
             "#,
             actor_id
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut **self.tx)
         .await?;
 
         items.retain(|user| user.id.unwrap_or_default() >= page.offset);
@@ -185,7 +192,7 @@ impl UserService for SqlxUserService {
         }
     }
 
-    async fn get_tasks(&self, actor_id: i32, id: i32, pagination: PageRequest) -> crate::Result<Page<Task>> {
+    async fn get_tasks(&mut self, actor_id: i32, id: i32, pagination: PageRequest) -> crate::Result<Page<Task>> {
         let mut items = sqlx::query_as!(
             Task,
             r#"
@@ -207,7 +214,7 @@ impl UserService for SqlxUserService {
             pagination.offset,
             pagination.limit
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut **self.tx)
         .await?;
 
         items.retain(|task| task.id.unwrap_or_default() > pagination.offset);

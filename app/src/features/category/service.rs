@@ -1,38 +1,38 @@
 use super::{CreateCategoryDto, UpdateCategoryDto};
 use crate::{entities::{Page, PageRequest, category::Category}, extract::WithRejection, features::auth::UserId};
+use crate::uow::{HasRepository, SqlxUnitOfWork};
 use axum::extract::{Json, Path, Query};
-use sqlx::PgPool;
 use aide::axum::routing::{get_with as get,post_with as post, delete_with as delete};
 
 type Unit = ();
 
 #[autoendpoint::endpoints(error=crate::HttpError, router=aide::axum::ApiRouter, method=get, tag="category")]
 #[async_trait::async_trait]
-pub trait CategoryService: Send + Sync + Clone + 'static {
+pub trait CategoryService {
     #[endpoint(ok=Json::<Category>,path="/{id}")]
     async fn get_by_id(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] id: i32,
     ) -> crate::Result<Category>;
 
     #[endpoint(ok=Json::<Page::<Category>>, path="/")]
     async fn get_list(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Query)] pagination: PageRequest,
     ) -> crate::Result<Page<Category>>;
 
     #[endpoint(ok=Json::<Category>,method=post,path="/")]
     async fn create_category(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(WithRejection<Json>)] body: CreateCategoryDto,
     ) -> crate::Result<Category>;
 
     #[endpoint(ok=Json::<Category>,method=post,path="/{id}")]
     async fn update_category(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] id: i32,
         #[extract(WithRejection<Json>)] body: UpdateCategoryDto,
@@ -40,26 +40,33 @@ pub trait CategoryService: Send + Sync + Clone + 'static {
 
     #[endpoint(ok=Unit,method=delete,path="/{id}")]
     async fn delete_category(
-        &self,
+        &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] id: i32,
     ) -> crate::Result<()>;
 }
 
-#[derive(Clone)]
-pub struct SqlxCategoryService {
-    pool: PgPool,
+pub struct SqlxCategoryService<'a> {
+    tx: &'a mut sqlx::Transaction<'static, sqlx::Postgres>,
 }
 
-impl SqlxCategoryService {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+impl<'a> SqlxCategoryService<'a> {
+    pub fn new(tx: &'a mut sqlx::Transaction<'static, sqlx::Postgres>) -> Self {
+        Self { tx }
+    }
+}
+
+impl HasRepository<CategoryServiceRepository> for SqlxUnitOfWork {
+    type Repo<'a> = SqlxCategoryService<'a>;
+
+    fn repo(&mut self) -> Self::Repo<'_> {
+        SqlxCategoryService::new(self.transaction())
     }
 }
 
 #[async_trait::async_trait]
-impl CategoryService for SqlxCategoryService {
-    async fn get_by_id(&self, actor_id: i32, id: i32) -> crate::Result<Category> {
+impl CategoryService for SqlxCategoryService<'_> {
+    async fn get_by_id(&mut self, actor_id: i32, id: i32) -> crate::Result<Category> {
         Ok(sqlx::query_as!(
             Category,
             r#"
@@ -73,11 +80,11 @@ impl CategoryService for SqlxCategoryService {
             actor_id,
             id
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **self.tx)
         .await?)
     }
 
-    async fn get_list(&self, actor_id: i32, pagination: PageRequest) -> crate::Result<Page<Category>> {
+    async fn get_list(&mut self, actor_id: i32, pagination: PageRequest) -> crate::Result<Page<Category>> {
         let mut items = sqlx::query_as!(
             Category,
             r#"
@@ -90,7 +97,7 @@ impl CategoryService for SqlxCategoryService {
             "#,
             actor_id
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut **self.tx)
         .await?;
 
         items.retain(|category| category.id.unwrap_or_default() > pagination.offset);
@@ -104,7 +111,7 @@ impl CategoryService for SqlxCategoryService {
         }
     }
 
-    async fn create_category(&self, actor_id: i32, body: CreateCategoryDto) -> crate::Result<Category> {
+    async fn create_category(&mut self, actor_id: i32, body: CreateCategoryDto) -> crate::Result<Category> {
         // todo!()
         Ok(sqlx::query_as!(
             Category,
@@ -121,12 +128,12 @@ impl CategoryService for SqlxCategoryService {
             body.badge_color,
             body.urgency
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **self.tx)
         .await?)
     }
 
     async fn update_category(
-        &self,
+        &mut self,
         actor_id: i32,
         id: i32,
         body: UpdateCategoryDto,
@@ -147,17 +154,17 @@ impl CategoryService for SqlxCategoryService {
             body.urgency,
             id
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **self.tx)
         .await?)
     }
 
-    async fn delete_category(&self, actor_id: i32, id: i32) -> crate::Result<()> {
+    async fn delete_category(&mut self, actor_id: i32, id: i32) -> crate::Result<()> {
         let affected = sqlx::query_scalar!(
             r#"SELECT delete_category($1, $2) AS "affected!""#,
             actor_id,
             id
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **self.tx)
         .await?;
         if affected == 0 {
             tracing::warn!("attempt to remove non-existent category");

@@ -1,33 +1,28 @@
-use aide::OperationInput;
 use aide::axum::ApiRouter;
 use aide::axum::routing::get;
 use aide::openapi::{Info, OpenApi};
 use aide::scalar::Scalar;
 use aide::transform::TransformOpenApi;
-use app::entities::user::User;
-use app::extract::WithRejection;
 use app::features::auth::UserId;
 use app::features::user::service::UserService;
+use app::uow::{HasRepository, SqlxUnitOfWork, UnitOfWork};
 use app::{
     AppState,
     config::AppConfig,
     features::{
-        auth::service::{AuthServiceEndpoints, SqlxAuthService},
-        category::service::{CategoryServiceEndpoints, SqlxCategoryService},
-        discussion::service::{DiscussionServiceEndpoints, SqlxDiscussionService},
-        project::service::{ProjectServiceEndpoints, SqlxProjectService},
-        status::service::{SqlxStatusService, StatusServiceEndpoints},
-        task::service::{SqlxTaskService, TaskServiceEndpoints},
-        user::service::{SqlxUserService, UserServiceEndpoints},
+        auth::service::AuthServiceEndpoints,
+        category::service::CategoryServiceEndpoints,
+        discussion::service::DiscussionServiceEndpoints,
+        project::service::ProjectServiceEndpoints,
+        status::service::StatusServiceEndpoints,
+        task::service::TaskServiceEndpoints,
+        user::service::UserServiceEndpoints,
     },
 };
-use axum::extract::State;
 use axum::response::Html;
 use axum::{Extension, Json};
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
 use opentelemetry_otlp::WithTonicConfig;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use tonic::transport::ClientTlsConfig;
 use tower_http::trace::TraceLayer;
 use tracing::instrument::WithSubscriber;
@@ -128,23 +123,32 @@ async fn main() {
         .merge(app::features::maintenance::routes())
         .nest(
             "/category",
-            CategoryServiceEndpoints::<SqlxCategoryService>::routes(),
+            CategoryServiceEndpoints::routes(),
         )
         .nest(
             "/discussion",
-            DiscussionServiceEndpoints::<SqlxDiscussionService>::routes(),
+            DiscussionServiceEndpoints::routes(),
         )
         .nest(
             "/project",
-            ProjectServiceEndpoints::<SqlxProjectService>::routes(),
+            ProjectServiceEndpoints::routes(),
         )
         .nest(
             "/status",
-            StatusServiceEndpoints::<SqlxStatusService>::routes(),
+            StatusServiceEndpoints::routes(),
         )
-        .nest("/auth", AuthServiceEndpoints::<SqlxAuthService>::routes())
-        .nest("/user", UserServiceEndpoints::<SqlxUserService>::routes())
-        .nest("/task", TaskServiceEndpoints::<SqlxTaskService>::routes())
+        .nest(
+            "/auth",
+            AuthServiceEndpoints::routes(),
+        )
+        .nest(
+            "/user",
+            UserServiceEndpoints::routes(),
+        )
+        .nest(
+            "/task",
+            TaskServiceEndpoints::routes(),
+        )
         .nest("/reports", app::features::reports::routes())
         .api_route("/index", get(index))
         .route("/api.json", get(serve_api))
@@ -158,12 +162,19 @@ async fn main() {
     axum::serve(listener, app).await.unwrap();
 }
 
-async fn multiple(State(db): State<SqlxAuthService>, user: UserId) -> Html<&'static str> {
+async fn multiple(_uow: SqlxUnitOfWork, _user: UserId) -> Html<&'static str> {
     Html("accepted")
 }
 
-async fn index(State(app): State<AppState>, user: UserId) -> Html<String> {
-    if let Ok(user) = app.user.get_by_id(user.0, user.0).await {
+async fn index(mut uow: SqlxUnitOfWork, user: UserId) -> Html<String> {
+    let result = {
+        let mut repo = <SqlxUnitOfWork as HasRepository<
+            app::features::user::service::UserServiceRepository,
+        >>::repo(&mut uow);
+        repo.get_by_id(user.0, user.0).await
+    };
+    let _ = uow.commit().await;
+    if let Ok(user) = result {
         Html(format!("Hello, <i>{} {}</i>", user.first_name(), user.second_name()))
     } else {
         Html(format!("No such user!"))

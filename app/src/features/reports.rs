@@ -3,16 +3,16 @@
 //! These handlers use runtime SQL instead of `sqlx::query!` macros so adding a
 //! report does not require regenerating the offline query cache.
 
-use aide::axum::{ApiRouter, routing::{get, get_with}};
+use aide::axum::{ApiRouter, routing::get_with};
 use axum::{
-    extract::{Query, State}, 
-    Json, Router,
+    extract::Query,
+    Json,
 };
 use chrono::NaiveDateTime;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{AppState, HttpError, features::auth::UserId};
+use crate::{AppState, HttpError, features::auth::UserId, uow::{SqlxUnitOfWork, UnitOfWork}};
 
 pub fn routes() -> ApiRouter<AppState> {
     ApiRouter::new()
@@ -45,7 +45,7 @@ struct DeadlineRankQuery {
 
 /// Tasks of a project ordered by deadline within each assignee.
 async fn deadline_rank(
-    State(app): State<AppState>,
+    mut uow: SqlxUnitOfWork,
     _user: UserId,
     Query(query): Query<DeadlineRankQuery>,
 ) -> Result<Json<Value>, HttpError> {
@@ -69,8 +69,9 @@ async fn deadline_rank(
         sqlx::AssertSqlSafe(sql.as_str()),
     )
     .bind(query.project_id)
-        .fetch_all(&app.db)
+        .fetch_all(&mut **uow.transaction())
         .await?;
+    uow.commit().await?;
 
     let items = rows
         .into_iter()
@@ -99,7 +100,7 @@ struct DeadlinesMissedQuery {
 
 /// Overdue, not-ready tasks of one employee.
 async fn deadlines_missed(
-    State(app): State<AppState>,
+    mut uow: SqlxUnitOfWork,
     _user: UserId,
     Query(query): Query<DeadlinesMissedQuery>,
 ) -> Result<Json<Value>, HttpError> {
@@ -119,8 +120,9 @@ async fn deadlines_missed(
     .bind(query.user_id)
     .bind(query.limit.unwrap_or(50))
     .bind(query.offset.unwrap_or(0))
-    .fetch_all(&app.db)
+    .fetch_all(&mut **uow.transaction())
     .await?;
+    uow.commit().await?;
 
     let items = rows
         .into_iter()
@@ -160,7 +162,7 @@ struct DeadlinesNextQuery {
 
 /// Upcoming, not-ready tasks of one employee.
 async fn deadlines_next(
-    State(app): State<AppState>,
+    mut uow: SqlxUnitOfWork,
     _user: UserId,
     Query(query): Query<DeadlinesNextQuery>,
 ) -> Result<Json<Value>, HttpError> {
@@ -179,8 +181,9 @@ async fn deadlines_next(
     >(include_str!("../../sql/complex/deadlines_next.sql"))
     .bind(query.user_id)
     .bind(query.limit.unwrap_or(20))
-    .fetch_all(&app.db)
+    .fetch_all(&mut **uow.transaction())
     .await?;
+    uow.commit().await?;
 
     let items = rows
         .into_iter()
@@ -220,7 +223,7 @@ struct LeastBusyQuery {
 
 /// Employees whose task count is below `max_tasks`.
 async fn least_busy(
-    State(app): State<AppState>,
+    mut uow: SqlxUnitOfWork,
     _user: UserId,
     Query(query): Query<LeastBusyQuery>,
 ) -> Result<Json<Value>, HttpError> {
@@ -229,8 +232,9 @@ async fn least_busy(
     ))
     .bind(query.project_id)
     .bind(query.max_tasks.unwrap_or(i64::MAX))
-    .fetch_all(&app.db)
+    .fetch_all(&mut **uow.transaction())
     .await?;
+    uow.commit().await?;
 
     let items = rows
         .into_iter()
@@ -257,7 +261,7 @@ struct TaskStatusTableQuery {
 /// duplicate column names. This wrapper uses explicit aliases so the result can
 /// be serialized safely.
 async fn task_status_table(
-    State(app): State<AppState>,
+    mut uow: SqlxUnitOfWork,
     _user: UserId,
     Query(query): Query<TaskStatusTableQuery>,
 ) -> Result<Json<Value>, HttpError> {
@@ -303,8 +307,9 @@ async fn task_status_table(
     )
     .bind(query.project_id)
     .bind(query.user_id)
-    .fetch_all(&app.db)
+    .fetch_all(&mut **uow.transaction())
     .await?;
+    uow.commit().await?;
 
     let items = rows
         .into_iter()
@@ -347,7 +352,7 @@ async fn task_status_table(
 }
 
 async fn status_list(
-    State(app): State<AppState>,
+    mut uow: SqlxUnitOfWork,
     _user: UserId,
 ) -> Result<Json<Value>, HttpError> {
     let rows = sqlx::query_as::<_, (i32, String, i32, bool, bool)>(
@@ -357,8 +362,9 @@ async fn status_list(
         ORDER BY id
         "#,
     )
-    .fetch_all(&app.db)
+    .fetch_all(&mut **uow.transaction())
     .await?;
+    uow.commit().await?;
 
     let items = rows
         .into_iter()
@@ -386,7 +392,7 @@ struct TasksPerUrgencyQuery {
 
 /// Task counts per urgency level for one user.
 async fn tasks_per_urgency(
-    State(app): State<AppState>,
+    mut uow: SqlxUnitOfWork,
     _user: UserId,
     Query(query): Query<TasksPerUrgencyQuery>,
 ) -> Result<Json<Value>, HttpError> {
@@ -394,8 +400,9 @@ async fn tasks_per_urgency(
         "../../sql/complex/tasks_per_urgency.sql"
     ))
     .bind(query.user_id)
-    .fetch_all(&app.db)
+    .fetch_all(&mut **uow.transaction())
     .await?;
+    uow.commit().await?;
 
     let items = rows
         .into_iter()
@@ -419,7 +426,7 @@ struct SearchProjectsQuery {
 }
 
 async fn search_projects(
-    State(app): State<AppState>,
+    mut uow: SqlxUnitOfWork,
     _user: UserId,
     Query(query): Query<SearchProjectsQuery>,
 ) -> Result<Json<Value>, HttpError> {
@@ -439,8 +446,9 @@ async fn search_projects(
     .bind(query.threshold.unwrap_or(0.0))
     .bind(query.limit.unwrap_or(50))
     .bind(query.offset.unwrap_or(0))
-    .fetch_all(&app.db)
+    .fetch_all(&mut **uow.transaction())
     .await?;
+    uow.commit().await?;
 
     let items = rows
         .into_iter()
@@ -469,7 +477,7 @@ struct SearchTasksQuery {
 }
 
 async fn search_tasks(
-    State(app): State<AppState>,
+    mut uow: SqlxUnitOfWork,
     _user: UserId,
     Query(query): Query<SearchTasksQuery>,
 ) -> Result<Json<Value>, HttpError> {
@@ -479,8 +487,9 @@ async fn search_tasks(
     >(include_str!("../../sql/complex/text_search/task.sql"))
     .bind(&query.q)
     .bind(query.threshold.unwrap_or(0.0))
-    .fetch_all(&app.db)
+    .fetch_all(&mut **uow.transaction())
     .await?;
+    uow.commit().await?;
 
     let items = rows
         .into_iter()
@@ -511,7 +520,7 @@ struct SearchUsersQuery {
 }
 
 async fn search_users(
-    State(app): State<AppState>,
+    mut uow: SqlxUnitOfWork,
     _user: UserId,
     Query(query): Query<SearchUsersQuery>,
 ) -> Result<Json<Value>, HttpError> {
@@ -522,8 +531,9 @@ async fn search_users(
     .bind(&query.q)
     .bind(query.limit.unwrap_or(50))
     .bind(query.offset.unwrap_or(0))
-    .fetch_all(&app.db)
+    .fetch_all(&mut **uow.transaction())
     .await?;
+    uow.commit().await?;
 
     let items = rows
         .into_iter()

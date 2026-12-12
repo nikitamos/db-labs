@@ -1,8 +1,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-pub mod service;
 pub mod jwt;
+pub mod service;
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct SignupDto {
@@ -22,13 +22,13 @@ pub struct SigninDto {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SessionDto {
-    pub access_token: String
+    pub access_token: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ChangePasswordDto {
     pub old_password: String,
-    pub new_password: String
+    pub new_password: String,
 }
 
 /// Authenticated user extracted from the `Authorization: Bearer <jwt>` header.
@@ -38,3 +38,21 @@ pub struct ChangePasswordDto {
 /// instantiation is the default `UserId<i32>`.
 #[derive(Debug)]
 pub struct UserId<T = i32>(pub T);
+
+mod authorization {
+    use axum::{
+        extract::{Request, State},
+        middleware::Next,
+        response::Response,
+    };
+    use tokio::task_local;
+
+    use crate::AppState;
+
+    task_local! {
+        static TRANSACTION: i32;
+    }
+
+    pub struct AuthorizationMiddleware;
+
+}
