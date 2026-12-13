@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
 use crate::{AppState, HttpError};
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub enum HealthStatus {
     #[default]
     Healthy,

@@ -1,7 +1,7 @@
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use crate::entities::{Page, Relation, user::User};
+use crate::entities::{Page, Relation, task::Task, user::User};
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct Project {
@@ -11,7 +11,7 @@ pub struct Project {
     pub(crate) description: Option<String>,
     pub(crate) start_time: Option<chrono::NaiveDateTime>,
     pub(crate) deadline: Option<chrono::NaiveDateTime>,
-    pub(crate) members: Relation<Page<User>>,
-    pub(crate) tasks: Relation<Page<()>>,
+    pub(crate) members: Vec<User>,
+    pub(crate) tasks: Vec<Task>,
 }
 

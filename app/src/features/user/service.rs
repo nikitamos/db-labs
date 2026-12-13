@@ -1,15 +1,12 @@
+use crate::uow::{HasRepository, SqlxUnitOfWork};
 use aide::axum::routing::{delete_with as delete, get_with as get, post_with as post};
 use autoendpoint::endpoints;
 use axum::extract::{Json, Path, Query};
-use crate::uow::{HasRepository, SqlxUnitOfWork};
 
 use crate::{
     entities::{Page, PageRequest, task::Task, user::User},
     extract::WithRejection,
-    features::{
-        auth::UserId,
-        user::UpdateUserDto,
-    },
+    features::{auth::UserId, user::UpdateUserDto},
 };
 
 type Unit = ();
@@ -58,7 +55,7 @@ pub trait UserService {
         &mut self,
         #[extract(UserId)] actor_id: i32,
         #[extract(Path)] id: i32,
-        #[extract(Query)] pagination: PageRequest
+        #[extract(Query)] pagination: PageRequest,
     ) -> crate::Result<Page<Task>>;
 
     /// Role names for a user, used by the browser user screens.
@@ -66,6 +63,9 @@ pub trait UserService {
 
     /// Adds a role to a user. The DB procedure enforces `write_user_roles`.
     async fn add_role(&mut self, actor_id: i32, user_id: i32, role: String) -> crate::Result<()>;
+
+    async fn remove_role(&mut self, actor_id: i32, user_id: i32, role: String)
+    -> crate::Result<()>;
 }
 
 pub struct SqlxUserService<'a> {
@@ -219,7 +219,28 @@ impl UserService for SqlxUserService<'_> {
         Ok(())
     }
 
-    async fn get_tasks(&mut self, actor_id: i32, id: i32, pagination: PageRequest) -> crate::Result<Page<Task>> {
+    async fn remove_role(
+        &mut self,
+        actor_id: i32,
+        user_id: i32,
+        role: String,
+    ) -> crate::Result<()> {
+        sqlx::query!("SELECT authorize_for($1, 'write_user_roles')", actor_id)
+            .execute(&mut **self.tx)
+            .await?;
+        sqlx::query!(r#"
+            DELETE FROM user_roles
+            WHERE user_id = $2
+              AND role_id IN (SELECT id FROM roles WHERE name=$1)"#, role, user_id).execute(&mut **self.tx).await?;
+        Ok(())
+    }
+
+    async fn get_tasks(
+        &mut self,
+        actor_id: i32,
+        id: i32,
+        pagination: PageRequest,
+    ) -> crate::Result<Page<Task>> {
         let mut items = sqlx::query_as!(
             Task,
             r#"

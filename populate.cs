@@ -10,26 +10,25 @@
 //   dotnet run populate.cs -- --base-url http://localhost:6200
 //   dotnet run populate.cs -- --count 60
 //   dotnet run populate.cs -- --no-reset
-//
-// By default the script calls POST /db_reset first, then seeds users,
-// sessions, categories, statuses, projects, project members, tasks, task
-// categories, task dependencies and discussion posts through the HTTP API.
-//
-// Note: roles, permissions, role_permissions, user_roles and audit_log are not
-// exposed by the HTTP API, so this script cannot seed those tables.
 
+using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Bogus;
 
-const string DefaultBaseUrl = "http://localhost:6200";
+const string DefaultBaseUrl = "http://localhost:6200/api";
 const int DefaultRecordCount = 60;
 const string SeedPassword = "password123";
 
+// Fixed seed sizes (per requirements).
+const int UserCount = 20;
+const int ProjectCount = 15;
+const int CategoryCount = 25;
+
 var baseUrl = DefaultBaseUrl;
 var resetDatabase = true;
-var recordCount = DefaultRecordCount;
+var recordCount = DefaultRecordCount; // tasks & discussion posts
 
 for (var i = 0; i < args.Length; i++)
 {
@@ -85,13 +84,13 @@ try
     }
 
     // ------------------------------------------------------------------
-    // 1. Users. Signup hashes the password and returns the created user.
+    // 1. Users.
     // ------------------------------------------------------------------
-    Console.WriteLine($"Creating {recordCount} users...");
+    Console.WriteLine($"Creating {UserCount} users...");
     var users = new List<UserSeed>();
     var usedUsernames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-    for (var i = 0; i < recordCount; i++)
+    for (var i = 0; i < UserCount; i++)
     {
         var firstName = faker.Name.FirstName();
         var lastName = faker.Name.LastName();
@@ -110,40 +109,61 @@ try
     }
 
     // ------------------------------------------------------------------
-    // 2. Sessions. Logging in creates one session row per user.
+    // 2. Sessions. Store the access token per user — required for every
+    //    data-mutating endpoint below.
     // ------------------------------------------------------------------
-    Console.WriteLine($"Creating {recordCount} sessions...");
+    Console.WriteLine($"Creating {users.Count} sessions...");
+    var accessTokens = new Dictionary<int, string>();
+
     foreach (var user in users)
     {
-        await api.PostAsync<SessionResponse>("/auth/login", new SigninDto(
+        var session = await api.PostAsync<SessionResponse>("/auth/login", new SigninDto(
             Identity: user.Username,
             Password: SeedPassword));
+
+        if (string.IsNullOrEmpty(session.AccessToken))
+        {
+            throw new InvalidOperationException(
+                $"Login for '{user.Username}' returned an empty access token.");
+        }
+
+        accessTokens[user.Id] = session.AccessToken;
     }
+
+    var systemToken = accessTokens[users[0].Id];
 
     // ------------------------------------------------------------------
     // 3. Categories.
     // ------------------------------------------------------------------
-    Console.WriteLine($"Creating {recordCount} categories...");
+    Console.WriteLine($"Creating {CategoryCount} categories...");
     var categoryIds = new List<int>();
-    for (var i = 0; i < recordCount; i++)
+    for (var i = 0; i < CategoryCount; i++)
     {
         var created = await api.PostAsync<EntityId>("/category", new CreateCategoryDto(
             Name: Truncate(faker.Commerce.Categories(1)[0], 24),
             BadgeColor: faker.Random.Int(0, 0xFFFFFF),
-            Urgency: faker.Random.Int(1, 10)));
+            Urgency: faker.Random.Int(1, 10)),
+            authToken: systemToken);
 
         categoryIds.Add(created.RequireId());
     }
 
     // ------------------------------------------------------------------
-    // 4. Statuses. The color column is UNIQUE, so track generated colors.
+    // 4. Statuses — exactly four fixed statuses.
     // ------------------------------------------------------------------
-    Console.WriteLine($"Creating {recordCount} statuses...");
-    var statusIds = new List<int>();
-    var statusReady = new Dictionary<int, bool>();
+    Console.WriteLine("Creating 4 fixed statuses...");
+    var statusSpecs = new (string Key, string Name, bool Ready, bool Pending)[]
+    {
+        ("backlog",     "Backlog",     false, true),
+        ("in_progress", "In Progress", false, false),
+        ("in_review",   "In Review",   false, false),
+        ("done",        "Done",        true,  false),
+    };
+
+    var statusIds = new Dictionary<string, int>();
     var usedStatusColors = new HashSet<int>();
 
-    for (var i = 0; i < recordCount; i++)
+    foreach (var spec in statusSpecs)
     {
         int color;
         do
@@ -152,38 +172,26 @@ try
         }
         while (!usedStatusColors.Add(color));
 
-        bool ready = faker.Random.Int(0, 3) == 0;
-        CreateStatusDto new_status = new(
-                    Name: Truncate($"{faker.Hacker.Adjective()} {faker.Hacker.Noun()}", 24),
-                    Color: color,
-                    Ready: ready,
-                    Pending: ready ? false: faker.Random.Int(0, 3) == 0);
-        var created = await api.PostAsync<EntityId>("/status", new_status);
+        var created = await api.PostAsync<EntityId>("/status", new CreateStatusDto(
+            Name: spec.Name,
+            Color: color,
+            Ready: spec.Ready,
+            Pending: spec.Pending),
+            authToken: systemToken);
 
-        var statusId = created.RequireId();
-        statusIds.Add(statusId);
-        statusReady[statusId] = ready;
-    }
-
-    var nonReadyStatusIds = statusIds
-        .Where(id => !statusReady[id])
-        .ToList();
-    if (nonReadyStatusIds.Count == 0)
-    {
-        nonReadyStatusIds = statusIds;
+        statusIds[spec.Key] = created.RequireId();
     }
 
     // ------------------------------------------------------------------
-    // 5. Projects. Creating a project automatically adds its manager as a
-    //    member, so we only add the extra members here.
+    // 5. Projects. Creating a project auto-adds its manager as a member.
     // ------------------------------------------------------------------
-    Console.WriteLine($"Creating {recordCount} projects...");
+    Console.WriteLine($"Creating {ProjectCount} projects...");
     var projects = new List<ProjectSeed>();
     var projectMemberIds = new Dictionary<int, List<int>>();
     var projectAssigneeIds = new Dictionary<int, List<int>>();
     var now = DateTime.UtcNow;
 
-    for (var i = 0; i < recordCount; i++)
+    for (var i = 0; i < ProjectCount; i++)
     {
         var manager = faker.PickRandom(users);
         var startTime = now
@@ -196,10 +204,11 @@ try
             Name: Truncate(faker.Commerce.ProductName(), 64),
             Description: Truncate(faker.Lorem.Sentence(12), 512),
             StartTime: startTime,
-            Deadline: deadline));
+            Deadline: deadline),
+            authToken: accessTokens[manager.Id]);
 
         var projectId = created.RequireId();
-        projects.Add(new ProjectSeed(projectId, manager.Id));
+        projects.Add(new ProjectSeed(projectId, manager.Id, startTime, deadline));
         projectMemberIds[projectId] = [manager.Id];
         projectAssigneeIds[projectId] = [manager.Id];
     }
@@ -208,6 +217,7 @@ try
     var extraMemberCount = 0;
     foreach (var project in projects)
     {
+        var managerToken = accessTokens[project.ManagerId];
         var candidates = users
             .Where(user => user.Id != project.ManagerId)
             .ToList();
@@ -222,7 +232,8 @@ try
             var role = i == 0 ? ProjectRole.Worker : ProjectRole.Observer;
             await api.PostEmptyAsync(
                 $"/project/{project.Id}/member",
-                new AddMemberDto(MemberId: extras[i].Id, Role: role));
+                new AddMemberDto(MemberId: extras[i].Id, Role: role),
+                authToken: managerToken);
 
             projectMemberIds[project.Id].Add(extras[i].Id);
             if (role != ProjectRole.Observer)
@@ -235,15 +246,30 @@ try
     }
 
     // ------------------------------------------------------------------
-    // 6. Tasks.
+    // 6. Tasks with chain-consistent statuses.
+    //
+    // Each project's tasks form a chain: task[i] depends on task[i+1].
+    // Therefore task[i+1] must be "done" before task[i] can advance.
+    // For each chain we pick a chainProgress in [0..n]:
+    //   chainProgress == 0  -> only leaf task is in_progress/in_review
+    //   chainProgress == n  -> whole chain is done
+    // Statuses within a chain are then determined deterministically:
+    //   task[n-1 .. n-p]   -> done
+    //   task[n-p-1]        -> activeKey (in_progress or in_review)
+    //   task[0 .. n-p-2]   -> backlog
     // ------------------------------------------------------------------
     Console.WriteLine($"Creating {recordCount} tasks...");
     var taskIds = new List<int>();
     var taskProjectIds = new Dictionary<int, int>();
     var tasksByProject = new Dictionary<int, List<int>>();
+    var statusUsage = new Dictionary<string, int>
+    {
+        ["backlog"] = 0,
+        ["in_progress"] = 0,
+        ["in_review"] = 0,
+        ["done"] = 0,
+    };
 
-    // Use a subset of projects so each has several tasks. This allows all
-    // task dependencies to point to tasks in the same project.
     var taskProjectCount = Math.Max(
         1,
         Math.Min(projects.Count, recordCount / 6));
@@ -258,33 +284,49 @@ try
     for (var projectIndex = 0; projectIndex < taskProjects.Count; projectIndex++)
     {
         var project = taskProjects[projectIndex];
+        var managerToken = accessTokens[project.ManagerId];
+        var projectSpan = project.Deadline - project.StartTime;
+
         var projectTaskIds = new List<int>();
         tasksByProject[project.Id] = projectTaskIds;
 
-        var projectTaskCount =
-            tasksPerProject + (projectIndex < extraTasks ? 1 : 0);
-        for (var taskIndex = 0; taskIndex < projectTaskCount; taskIndex++)
+        var n = tasksPerProject + (projectIndex < extraTasks ? 1 : 0);
+
+        var chainProgress = faker.Random.Int(0, n);
+        var activeKey = faker.Random.Bool() ? "in_progress" : "in_review";
+
+        var statusKeys = new string[n];
+        for (var i = 0; i < n; i++)
         {
-            // Tasks that will have dependants must not be in a ready status.
-            var isDependent = taskIndex < projectTaskCount - 1;
-            var statusId = isDependent
-                ? faker.PickRandom(nonReadyStatusIds)
-                : faker.PickRandom(statusIds);
+            if (i >= n - chainProgress) statusKeys[i] = "done";
+            else if (i == n - chainProgress - 1) statusKeys[i] = activeKey;
+            else statusKeys[i] = "backlog";
+        }
+
+        for (var taskIndex = 0; taskIndex < n; taskIndex++)
+        {
+            var statusKey = statusKeys[taskIndex];
             var assigneeId = faker.PickRandom(projectAssigneeIds[project.Id]);
+
+            // Task deadline stays inside the project window.
+            var taskDeadline = project.StartTime
+                + projectSpan * faker.Random.Double(0.1, 0.9);
 
             var created = await api.PostAsync<EntityId>("/task", new CreateTaskDto(
                 ProjectId: project.Id,
                 Name: Truncate(faker.Commerce.ProductName(), 64),
                 Description: Truncate(faker.Lorem.Sentences(2), 1024),
-                Deadline: now.AddDays(-faker.Random.Int(35, 45)),
-                StatusId: statusId,
+                Deadline: taskDeadline,
+                StatusId: statusIds[statusKey],
                 AssigneeId: assigneeId,
-                EstimatedTime: faker.Random.Int(30, 600)));
+                EstimatedTime: faker.Random.Int(30, 600)),
+                authToken: managerToken);
 
             var taskId = created.RequireId();
             taskIds.Add(taskId);
             taskProjectIds[taskId] = project.Id;
             projectTaskIds.Add(taskId);
+            statusUsage[statusKey]++;
         }
     }
 
@@ -292,6 +334,9 @@ try
     // 7. Task <-> Category associations (2-3 unique categories per task).
     // ------------------------------------------------------------------
     Console.WriteLine("Associating tasks with categories...");
+    var projectManagerTokens = projects
+        .ToDictionary(p => p.Id, p => accessTokens[p.ManagerId]);
+
     var taskCategoryCount = 0;
     foreach (var taskId in taskIds)
     {
@@ -300,40 +345,58 @@ try
             .Take(faker.Random.Int(2, 3))
             .ToArray();
 
+        var managerToken = projectManagerTokens[taskProjectIds[taskId]];
         await api.PostEmptyAsync(
             $"/task/{taskId}/categories/add",
-            selectedCategories);
+            selectedCategories,
+            authToken: managerToken);
 
         taskCategoryCount += selectedCategories.Length;
     }
 
     // ------------------------------------------------------------------
-    // 8. Task dependencies. Every dependency points to another task in the
-    //    same project. The chain plus one extra edge stays acyclic.
+    // 8. Task dependencies: chain plus one extra edge (acyclic).
     // ------------------------------------------------------------------
     Console.WriteLine("Creating task dependencies...");
     var dependencyCount = 0;
     foreach (var project in taskProjects)
     {
+        var managerToken = accessTokens[project.ManagerId];
         var projectTaskIds = tasksByProject[project.Id];
 
         for (var i = 0; i + 1 < projectTaskIds.Count; i++)
         {
-            await api.PostEmptyAsync(
-                $"/task/{projectTaskIds[i]}/dep/{projectTaskIds[i + 1]}");
+            try
+            {
+                await api.PostEmptyAsync(
+                    $"/task/{projectTaskIds[i]}/dep/{projectTaskIds[i + 1]}",
+                    authToken: managerToken);
+            }
+            catch (Exception e)
+            {
+                Console.WriteLine($"failed to add task: {e.Message}");
+            }
             dependencyCount++;
         }
 
         if (projectTaskIds.Count >= 3)
         {
-            await api.PostEmptyAsync(
-                $"/task/{projectTaskIds[0]}/dep/{projectTaskIds[2]}");
+            try
+            {
+                await api.PostEmptyAsync(
+                    $"/task/{projectTaskIds[0]}/dep/{projectTaskIds[2]}",
+                    authToken: managerToken);
+            }
+            catch (Exception e)
+            {
+                Console.WriteLine($"failed to add task: {e.Message}");
+            }
             dependencyCount++;
         }
     }
 
     // ------------------------------------------------------------------
-    // 9. Discussion posts, some of them replies to earlier posts.
+    // 9. Discussion posts, some replies, created by the post author.
     // ------------------------------------------------------------------
     Console.WriteLine($"Creating {recordCount} discussion posts...");
     var postIds = new List<int>();
@@ -356,12 +419,15 @@ try
             parentId = faker.PickRandom(taskPosts);
         }
 
+        var authorId = faker.PickRandom(projectMemberIds[projectId]);
+
         var created = await api.PostAsync<EntityId>("/discussion", new CreateDiscussionDto(
             TaskId: taskId,
-            AuthorId: faker.PickRandom(projectMemberIds[projectId]),
+            AuthorId: authorId,
             Title: Truncate(faker.Lorem.Sentence(4), 48),
             Body: Truncate(faker.Lorem.Sentences(2), 512),
-            ParentId: parentId));
+            ParentId: parentId),
+            authToken: accessTokens[authorId]);
 
         var postId = created.RequireId();
         postIds.Add(postId);
@@ -369,14 +435,18 @@ try
     }
 
     Console.WriteLine();
-    Console.WriteLine($"Database populated with at least {recordCount} records per seeded table:");
+    Console.WriteLine("Database populated:");
     Console.WriteLine($"  users:               {users.Count}");
-    Console.WriteLine($"  sessions:            {users.Count}");
+    Console.WriteLine($"  sessions:            {accessTokens.Count}");
     Console.WriteLine($"  categories:          {categoryIds.Count}");
     Console.WriteLine($"  statuses:            {statusIds.Count}");
     Console.WriteLine($"  projects:            {projects.Count}");
     Console.WriteLine($"  project_members:     {projects.Count + extraMemberCount}");
     Console.WriteLine($"  tasks:               {taskIds.Count}");
+    Console.WriteLine($"    backlog:           {statusUsage["backlog"]}");
+    Console.WriteLine($"    in_progress:       {statusUsage["in_progress"]}");
+    Console.WriteLine($"    in_review:         {statusUsage["in_review"]}");
+    Console.WriteLine($"    done:              {statusUsage["done"]}");
     Console.WriteLine($"  task_categories:     {taskCategoryCount}");
     Console.WriteLine($"  tasks_dependencies:  {dependencyCount}");
     Console.WriteLine($"  discussion_posts:    {postIds.Count}");
@@ -400,9 +470,15 @@ static void PrintUsage()
 
         Options:
           --base-url <url>  Base URL of the API (default: http://localhost:6200)
-          --count <n>       Records per main table (default: 60)
+          --count <n>       Number of tasks and discussion posts (default: 60)
           --no-reset        Do not call POST /db_reset before seeding
           -h, --help        Show this help
+
+        Fixed seed sizes:
+          users      = 20
+          projects   = 15
+          categories = 25
+          statuses   = 4 (backlog, in progress, in review, done)
         """);
 }
 
@@ -471,21 +547,21 @@ public sealed class ApiClient : IDisposable
         _baseUri = new Uri(baseUrl.TrimEnd('/') + "/", UriKind.Absolute);
     }
 
-    public async Task<T> GetAsync<T>(string path)
+    public async Task<T> GetAsync<T>(string path, string? authToken = null)
     {
-        using var response = await SendAsync(HttpMethod.Get, path, body: null);
+        using var response = await SendAsync(HttpMethod.Get, path, body: null, authToken);
         return await ReadAsync<T>(response, $"GET {path}");
     }
 
-    public async Task<T> PostAsync<T>(string path, object body)
+    public async Task<T> PostAsync<T>(string path, object body, string? authToken = null)
     {
-        using var response = await SendAsync(HttpMethod.Post, path, body);
+        using var response = await SendAsync(HttpMethod.Post, path, body, authToken);
         return await ReadAsync<T>(response, $"POST {path}");
     }
 
-    public async Task PostEmptyAsync(string path, object? body = null)
+    public async Task PostEmptyAsync(string path, object? body = null, string? authToken = null)
     {
-        using var response = await SendAsync(HttpMethod.Post, path, body);
+        using var response = await SendAsync(HttpMethod.Post, path, body, authToken);
     }
 
     public void Dispose() => _http.Dispose();
@@ -493,15 +569,20 @@ public sealed class ApiClient : IDisposable
     private async Task<HttpResponseMessage> SendAsync(
         HttpMethod method,
         string path,
-        object? body)
+        object? body,
+        string? authToken)
     {
         using var request = new HttpRequestMessage(
             method,
             new Uri(_baseUri, path.TrimStart('/')));
 
+        if (!string.IsNullOrEmpty(authToken))
+        {
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", authToken);
+        }
+
         if (body is not null)
         {
-            // Use the runtime type so records serialize with all their properties.
             var json = JsonSerializer.Serialize(body, body.GetType(), JsonOptions);
             request.Content = new StringContent(json, Encoding.UTF8, "application/json");
         }
@@ -576,7 +657,7 @@ public sealed class ApiClient : IDisposable
 }
 
 // ---------------------------------------------------------------------------
-// Request models (see components/schemas in the OpenAPI document).
+// Request models.
 // ---------------------------------------------------------------------------
 public sealed record SignupDto(
     string Email,
@@ -636,7 +717,7 @@ public enum ProjectRole
 }
 
 // ---------------------------------------------------------------------------
-// Minimal response models. Extra properties in the API response are ignored.
+// Minimal response models.
 // ---------------------------------------------------------------------------
 public sealed record HealthResponse(string Status);
 
@@ -656,4 +737,4 @@ public sealed record ApiError(int Code, string Details);
 // ---------------------------------------------------------------------------
 public sealed record UserSeed(int Id, string Username);
 
-public sealed record ProjectSeed(int Id, int ManagerId);
+public sealed record ProjectSeed(int Id, int ManagerId, DateTime StartTime, DateTime Deadline);

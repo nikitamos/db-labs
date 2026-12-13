@@ -309,7 +309,16 @@ pub async fn view(
                             } @else {
                                 div class="mb-3 d-flex flex-wrap gap-1" {
                                     @for role in &roles {
-                                        span class="badge text-bg-secondary" { (role) }
+                                        span class="badge text-bg-secondary d-inline-flex align-items-center gap-2 py-1 ps-2 pe-1" {
+                                            (role)
+                                            button type="button"
+                                                class="btn-close btn-close-white p-0 m-0"
+                                                style="font-size:0.55em;"
+                                                aria-label=(format!("Remove role {}", role))
+                                                hx-delete=(format!("/users/{id}/role/{}", role))
+                                                hx-confirm=(format!("Remove role \"{}\" from this user?", role))
+                                                hx-target="body" hx-swap="outerHTML" {}
+                                        }
                                     }
                                 }
                             }
@@ -417,6 +426,20 @@ pub async fn add_role(
         &headers,
         &format!("/users/{id}"),
     ))
+}
+
+pub async fn remove_role(
+    mut uow: SqlxUnitOfWork,
+    headers: HeaderMap,
+    user: UserId,
+    Path((id, role)): Path<(i32, String)>,
+) -> WebResult<Response> {
+    {
+        let mut repo = <SqlxUnitOfWork as HasRepository<UserServiceRepository>>::repo(&mut uow);
+        repo.remove_role(user.0, id, role).await?;
+    }
+    uow.commit().await?;
+    Ok(crate::web::htmx_redirect(&headers, &format!("/users/{id}")))
 }
 
 pub async fn delete(

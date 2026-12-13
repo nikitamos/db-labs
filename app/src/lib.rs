@@ -319,6 +319,7 @@ pub mod uow {
     use crate::features::auth::{UserId, jwt::JwtAuthState};
     use crate::{HttpError, Result};
 
+    #[allow(async_fn_in_trait)]
     pub trait UnitOfWork {
         async fn abort(self) -> Result<()>;
         async fn commit(self) -> Result<()>;
@@ -427,6 +428,10 @@ pub mod uow {
                 .map_err(Into::into)
         }
     }
+}
+
+pub async fn api_not_found() -> HttpError {
+    Error::NotFound.into()
 }
 
 pub mod db;

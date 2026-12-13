@@ -4,13 +4,12 @@
 //! plain Maud + HTMX + Bootstrap (CDN) mounted on the same Axum state.
 
 use axum::{
-    Router,
-    http::{HeaderMap, HeaderValue, header},
-    response::{IntoResponse, Redirect, Response},
+    Router, extract::State, http::{HeaderMap, HeaderValue, StatusCode, header}, response::{IntoResponse, Redirect, Response}, routing::{delete, get},
 };
 use chrono::NaiveDateTime;
+use maud::html;
 
-use crate::{AppState, entities::PageRequest};
+use crate::{AppState, entities::PageRequest, web::layout::simple_page};
 
 pub mod auth;
 pub mod categories;
@@ -23,106 +22,140 @@ pub mod statuses;
 pub mod tasks;
 pub mod users;
 
+pub async fn health(State(app): State<AppState>) -> impl IntoResponse {
+    let result = (*app.health.lock()).clone();
+    let (title, description, code) = match result {
+        crate::features::maintenance::HealthStatus::Healthy => {
+            ("Healthy", "The app is running normally", StatusCode::OK)
+        }
+        crate::features::maintenance::HealthStatus::DbSetupFailed(ref reason) => (
+            "DB Setup failed",
+            reason.as_str(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    };
+    (
+        code,
+        simple_page(
+            title,
+            html! {
+                div class="card shadow-sm" {
+                    div class="card-body p-4" {
+                        h1 class="h4" { (title) }
+                        p class="text-secondary" { (description) }
+                        div class="mt-3 d-flex gap-2" {
+                            a class="btn btn-primary btn-sm" href="/" { "Back to dashboard" }
+                        }
+                    }
+                }
+            },
+        ),
+    )
+}
+
 /// The browser front-end router. It is deliberately a plain `axum::Router`
 /// so its handlers do not appear in the OpenAPI document.
 pub fn routes() -> Router<AppState> {
     let protected = Router::new()
-        .route("/", axum::routing::get(dashboard::index))
-        .route("/dashboard", axum::routing::get(dashboard::index))
-        .route(
-            "/statuses",
-            axum::routing::get(statuses::list).post(statuses::create),
-        )
-        .route("/statuses/new", axum::routing::get(statuses::new))
-        .route(
-            "/statuses/{id}/edit",
-            axum::routing::get(statuses::edit),
-        )
+        .route("/", get(dashboard::index))
+        .route("/dashboard", get(dashboard::index))
+        .route("/statuses", get(statuses::list).post(statuses::create))
+        .route("/statuses/new", get(statuses::new))
+        .route("/statuses/{id}/edit", get(statuses::edit))
         .route(
             "/statuses/{id}",
             axum::routing::post(statuses::update).delete(statuses::delete),
         )
         .route(
             "/categories",
-            axum::routing::get(categories::list).post(categories::create),
+            get(categories::list).post(categories::create),
         )
-        .route("/categories/new", axum::routing::get(categories::new))
-        .route(
-            "/categories/{id}/edit",
-            axum::routing::get(categories::edit),
-        )
+        .route("/categories/new", get(categories::new))
+        .route("/categories/{id}/edit", get(categories::edit))
         .route(
             "/categories/{id}",
             axum::routing::post(categories::update).delete(categories::delete),
         )
+        .route("/users", get(users::list).post(users::create))
+        .route("/users/new", get(users::new))
         .route(
-            "/users",
-            axum::routing::get(users::list).post(users::create),
+            "/users/{id}",
+            get(users::view).delete(users::delete).post(users::update),
         )
-        .route("/users/new", axum::routing::get(users::new))
-        .route("/users/{id}", axum::routing::get(users::view).delete(users::delete).post(users::update))
-        .route("/users/{id}/edit", axum::routing::get(users::edit))
+        .route("/users/{id}/edit", get(users::edit))
         .route("/users/{id}/role", axum::routing::post(users::add_role))
-        .route(
-            "/projects",
-            axum::routing::get(projects::list).post(projects::create),
-        )
-        .route("/projects/new", axum::routing::get(projects::new))
+        .route("/users/{id}/role/{role}", delete(users::remove_role))
+        .route("/projects", get(projects::list).post(projects::create))
+        .route("/projects/new", get(projects::new))
         .route(
             "/projects/{id}",
-            axum::routing::get(projects::view)
+            get(projects::view)
                 .post(projects::update)
                 .delete(projects::delete),
         )
-        .route("/projects/{id}/edit", axum::routing::get(projects::edit))
-        .route("/projects/{id}/members", axum::routing::post(projects::add_member))
+        .route("/projects/{id}/edit", get(projects::edit))
+        .route(
+            "/projects/{id}/members",
+            axum::routing::post(projects::add_member),
+        )
         .route(
             "/projects/{id}/members/{user_id}",
             axum::routing::delete(projects::remove_member),
         )
-        .route(
-            "/tasks",
-            axum::routing::get(tasks::list).post(tasks::create),
-        )
-        .route("/tasks/new", axum::routing::get(tasks::new))
+        .route("/tasks", get(tasks::list).post(tasks::create))
+        .route("/tasks/new", get(tasks::new))
         .route(
             "/tasks/{id}",
-            axum::routing::get(tasks::view)
-                .post(tasks::update)
-                .delete(tasks::delete),
+            get(tasks::view).post(tasks::update).delete(tasks::delete),
         )
-        .route("/tasks/{id}/edit", axum::routing::get(tasks::edit))
-        .route("/tasks/{id}/status", axum::routing::post(tasks::change_status))
-        .route("/tasks/{id}/assignee", axum::routing::post(tasks::change_assignee))
-        .route("/tasks/{id}/dependencies", axum::routing::post(tasks::add_dependency))
+        .route("/tasks/{id}/edit", get(tasks::edit))
+        .route(
+            "/tasks/{id}/status",
+            axum::routing::post(tasks::change_status),
+        )
+        .route(
+            "/tasks/{id}/assignee",
+            axum::routing::post(tasks::change_assignee),
+        )
+        .route(
+            "/tasks/{id}/dependencies",
+            axum::routing::post(tasks::add_dependency),
+        )
         .route(
             "/tasks/{id}/dependencies/{dependency}",
             axum::routing::delete(tasks::remove_dependency),
         )
-        .route("/tasks/{id}/categories", axum::routing::post(tasks::add_category))
+        .route(
+            "/tasks/{id}/categories",
+            axum::routing::post(tasks::add_category),
+        )
         .route(
             "/tasks/{id}/categories/{category}",
             axum::routing::delete(tasks::remove_category),
         )
         .route(
             "/discussions",
-            axum::routing::get(discussions::list).post(discussions::create),
+            get(discussions::list).post(discussions::create),
         )
-        .route("/discussions/new", axum::routing::get(discussions::new))
+        .route("/discussions/new", get(discussions::new))
         .route(
             "/discussions/{id}",
-            axum::routing::get(discussions::view)
+            get(discussions::view)
                 .post(discussions::update)
                 .delete(discussions::delete),
         )
-        .route("/discussions/{id}/edit", axum::routing::get(discussions::edit))
-        .route("/discussions/{id}/reply", axum::routing::post(discussions::reply))
-        .route("/reports-ui", axum::routing::get(dashboard::reports))
-        .route("/reports-ui/statuses", axum::routing::get(dashboard::report_statuses));
+        .route("/discussions/{id}/edit", get(discussions::edit))
+        .route(
+            "/discussions/{id}/reply",
+            axum::routing::post(discussions::reply),
+        )
+        .route("/reports-ui", get(dashboard::reports))
+        .route("/reports-ui/statuses", get(dashboard::report_statuses))
+        .route("/health", get(health));
 
     Router::new()
-        .route("/login", axum::routing::get(auth::login_page).post(auth::login))
-        .route("/signup", axum::routing::get(auth::signup_page).post(auth::signup))
+        .route("/login", get(auth::login_page).post(auth::login))
+        .route("/signup", get(auth::signup_page).post(auth::signup))
         .route("/logout", axum::routing::post(auth::logout))
         // Protected routes get the HTML error mapping; login/logout are
         // intentionally exempt so a missing cookie never causes a loop.

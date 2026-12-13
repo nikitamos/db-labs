@@ -12,14 +12,20 @@ pub mod user;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PageRequest<Oft: Ord + Default = i32> {
+    #[serde(default="default_limit")]
     pub limit: i64,
+    #[serde(default)]
     pub offset: Oft,
+}
+
+fn default_limit() -> i64 {
+    20
 }
 
 impl Default for PageRequest {
     fn default() -> Self {
         Self {
-            limit: 5,
+            limit: 20,
             offset: 0,
         }
     }

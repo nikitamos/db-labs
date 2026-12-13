@@ -10,12 +10,9 @@ use app::{
     AppState,
     config::AppConfig,
     features::{
-        auth::service::AuthServiceEndpoints,
-        category::service::CategoryServiceEndpoints,
-        discussion::service::DiscussionServiceEndpoints,
-        project::service::ProjectServiceEndpoints,
-        status::service::StatusServiceEndpoints,
-        task::service::TaskServiceEndpoints,
+        auth::service::AuthServiceEndpoints, category::service::CategoryServiceEndpoints,
+        discussion::service::DiscussionServiceEndpoints, project::service::ProjectServiceEndpoints,
+        status::service::StatusServiceEndpoints, task::service::TaskServiceEndpoints,
         user::service::UserServiceEndpoints,
     },
 };
@@ -121,49 +118,28 @@ async fn main() {
 
     let api_router = ApiRouter::new()
         .merge(app::features::maintenance::routes())
-        .nest(
-            "/category",
-            CategoryServiceEndpoints::routes(),
-        )
-        .nest(
-            "/discussion",
-            DiscussionServiceEndpoints::routes(),
-        )
-        .nest(
-            "/project",
-            ProjectServiceEndpoints::routes(),
-        )
-        .nest(
-            "/status",
-            StatusServiceEndpoints::routes(),
-        )
-        .nest(
-            "/auth",
-            AuthServiceEndpoints::routes(),
-        )
-        .nest(
-            "/user",
-            UserServiceEndpoints::routes(),
-        )
-        .nest(
-            "/task",
-            TaskServiceEndpoints::routes(),
-        )
+        .nest("/category", CategoryServiceEndpoints::routes())
+        .nest("/discussion", DiscussionServiceEndpoints::routes())
+        .nest("/project", ProjectServiceEndpoints::routes())
+        .nest("/status", StatusServiceEndpoints::routes())
+        .nest("/auth", AuthServiceEndpoints::routes())
+        .nest("/user", UserServiceEndpoints::routes())
+        .nest("/task", TaskServiceEndpoints::routes())
         .nest("/reports", app::features::reports::routes())
         .api_route("/index", get(index))
         .route("/api.json", get(serve_api))
         .route("/ffff", get(multiple))
-        .route("/docs", Scalar::new("/api.json").axum_route())
-        .finish_api(&mut api);
+        .route("/docs", Scalar::new("/api/api.json").axum_route())
+        .fallback(app::api_not_found);
 
     // The REST router keeps its JSON errors and stays out of the SSR error
     // mapping. The browser router is merged on top as a plain Axum router.
-    let app: axum::Router<AppState> = api_router.into();
-    let app = app
-        .merge(app::web::routes())
+    let app = ApiRouter::from(app::web::routes())
+        .nest("/api", api_router)
         .layer(TraceLayer::new_for_http())
-        .layer(Extension(api))
-        .with_state(state);
+        .finish_api(&mut api)
+        .with_state(state)
+        .layer(Extension(api));
 
     axum::serve(listener, app).await.unwrap();
 }
@@ -181,7 +157,11 @@ async fn index(mut uow: SqlxUnitOfWork, user: UserId) -> Html<String> {
     };
     let _ = uow.commit().await;
     if let Ok(user) = result {
-        Html(format!("Hello, <i>{} {}</i>", user.first_name(), user.second_name()))
+        Html(format!(
+            "Hello, <i>{} {}</i>",
+            user.first_name(),
+            user.second_name()
+        ))
     } else {
         Html(format!("No such user!"))
     }

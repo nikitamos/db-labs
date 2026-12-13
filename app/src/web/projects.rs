@@ -7,12 +7,7 @@ use axum::{
 use maud::{Markup, html};
 use serde::Deserialize;
 
-use crate::entities::{
-    Page, PageRequest, ProjectRole,
-    project::Project,
-    task::Task,
-    user::User,
-};
+use crate::entities::{Page, PageRequest, ProjectRole, project::Project, task::Task, user::User};
 use crate::features::auth::UserId;
 use crate::features::project::{
     AddMemberDro, CreateProjectDto, UpdateProjectDto,
@@ -236,8 +231,8 @@ pub async fn create(
         .map_err(|_| bad_request("manager_id must be a number"))?;
     let start = parse_dt(&form.start_time)
         .ok_or_else(|| bad_request("start_time must be a date and time"))?;
-    let deadline = parse_dt(&form.deadline)
-        .ok_or_else(|| bad_request("deadline must be a date and time"))?;
+    let deadline =
+        parse_dt(&form.deadline).ok_or_else(|| bad_request("deadline must be a date and time"))?;
 
     let project = {
         let mut repo = <SqlxUnitOfWork as HasRepository<ProjectServiceRepository>>::repo(&mut uow);
@@ -260,11 +255,7 @@ pub async fn create(
     )))
 }
 
-pub async fn view(
-    mut uow: SqlxUnitOfWork,
-    user: UserId,
-    Path(id): Path<i32>,
-) -> WebResult<Markup> {
+pub async fn view(mut uow: SqlxUnitOfWork, user: UserId, Path(id): Path<i32>) -> WebResult<Markup> {
     let request = PageRequest {
         limit: 20,
         offset: 0,
@@ -272,11 +263,13 @@ pub async fn view(
     let (project, members, tasks, users) = {
         let mut repo = <SqlxUnitOfWork as HasRepository<ProjectServiceRepository>>::repo(&mut uow);
         let project = repo.get_by_id(user.0, id).await?;
+        tracing::debug!(?project);
         let members = repo.members(user.0, id).await?;
         let tasks = repo.project_tasks(user.0, id, request.clone()).await?;
         drop(repo);
 
-        let mut users_repo = <SqlxUnitOfWork as HasRepository<UserServiceRepository>>::repo(&mut uow);
+        let mut users_repo =
+            <SqlxUnitOfWork as HasRepository<UserServiceRepository>>::repo(&mut uow);
         let users = users_repo
             .fetch_list(
                 user.0,
@@ -453,11 +446,7 @@ fn tasks_table(page: &Page<Task>) -> Markup {
     }
 }
 
-pub async fn edit(
-    mut uow: SqlxUnitOfWork,
-    user: UserId,
-    Path(id): Path<i32>,
-) -> WebResult<Markup> {
+pub async fn edit(mut uow: SqlxUnitOfWork, user: UserId, Path(id): Path<i32>) -> WebResult<Markup> {
     let project = {
         let mut repo = <SqlxUnitOfWork as HasRepository<ProjectServiceRepository>>::repo(&mut uow);
         repo.get_by_id(user.0, id).await?
@@ -493,8 +482,8 @@ pub async fn update(
         .map_err(|_| bad_request("manager_id must be a number"))?;
     let start = parse_dt(&form.start_time)
         .ok_or_else(|| bad_request("start_time must be a date and time"))?;
-    let deadline = parse_dt(&form.deadline)
-        .ok_or_else(|| bad_request("deadline must be a date and time"))?;
+    let deadline =
+        parse_dt(&form.deadline).ok_or_else(|| bad_request("deadline must be a date and time"))?;
 
     {
         let mut repo = <SqlxUnitOfWork as HasRepository<ProjectServiceRepository>>::repo(&mut uow);
@@ -512,7 +501,10 @@ pub async fn update(
         .await?;
     }
     uow.commit().await?;
-    Ok(crate::web::htmx_redirect(&headers, &format!("/projects/{id}")))
+    Ok(crate::web::htmx_redirect(
+        &headers,
+        &format!("/projects/{id}"),
+    ))
 }
 
 pub async fn add_member(
