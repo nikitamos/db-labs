@@ -57,6 +57,32 @@ pub trait DiscussionService {
         #[extract(Path)] parent_id: i32,
         #[extract(Query)] page: PageRequest,
     ) -> crate::Result<Page<DiscussionPost>>;
+
+    /// Flat discussion feed for the browser screens. `read_discussion_post`
+    /// authorizes every row, so visibility matches the REST API.
+    async fn get_list(
+        &mut self,
+        actor_id: i32,
+        limit: i64,
+        offset: i32,
+    ) -> crate::Result<Vec<DiscussionEntry>>;
+
+    /// Replies to one discussion post.
+    async fn get_replies(&mut self, actor_id: i32, parent_id: i32) -> crate::Result<Vec<DiscussionEntry>>;
+}
+
+/// A display-oriented discussion row used by the SSR screens.
+#[derive(Debug, Clone)]
+pub struct DiscussionEntry {
+    pub id: i32,
+    pub task_id: Option<i32>,
+    pub task_name: Option<String>,
+    pub author_id: Option<i32>,
+    pub author_name: Option<String>,
+    pub title: String,
+    pub body: String,
+    pub parent_id: Option<i32>,
+    pub created_at: Option<chrono::NaiveDateTime>,
 }
 
 pub struct SqlxDiscussionService<'a> {
@@ -252,5 +278,119 @@ impl DiscussionService for SqlxDiscussionService<'_> {
             let last = items.last().and_then(|x| x.id).unwrap_or_default();
             Ok(Page::next(last, items, page))
         }
+    }
+
+    async fn get_list(
+        &mut self,
+        actor_id: i32,
+        limit: i64,
+        offset: i32,
+    ) -> crate::Result<Vec<DiscussionEntry>> {
+        type Row = (
+            i32,
+            Option<i32>,
+            Option<String>,
+            Option<i32>,
+            Option<String>,
+            String,
+            String,
+            Option<i32>,
+            Option<chrono::NaiveDateTime>,
+        );
+        let rows: Vec<Row> = sqlx::query_as(
+            r#"
+            SELECT dp.id, dp.task_id, t.name, dp.author_id,
+                   NULLIF(trim(concat_ws(' ', u.first_name, u.second_name)), ''),
+                   dp.title, dp.body, dp.parent_id, dp.created_at
+            FROM discussion_posts AS dp
+            LEFT JOIN users AS u ON u.id = dp.author_id
+            LEFT JOIN tasks AS t ON t.id = dp.task_id
+            WHERE EXISTS (SELECT 1 FROM read_discussion_post($1, dp.id))
+            ORDER BY dp.id DESC
+            "#,
+        )
+        .bind(actor_id)
+        .fetch_all(&mut **self.tx)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .skip(offset.max(0) as usize)
+            .take(limit.max(0) as usize)
+            .map(|row| entry_from_row(row))
+            .collect())
+    }
+
+    async fn get_replies(
+        &mut self,
+        actor_id: i32,
+        parent_id: i32,
+    ) -> crate::Result<Vec<DiscussionEntry>> {
+        type Row = (
+            i32,
+            Option<i32>,
+            Option<String>,
+            Option<i32>,
+            Option<String>,
+            String,
+            String,
+            Option<i32>,
+            Option<chrono::NaiveDateTime>,
+        );
+        let rows: Vec<Row> = sqlx::query_as(
+            r#"
+            SELECT dp.id, dp.task_id, t.name, dp.author_id,
+                   NULLIF(trim(concat_ws(' ', u.first_name, u.second_name)), ''),
+                   dp.title, dp.body, dp.parent_id, dp.created_at
+            FROM discussion_posts AS dp
+            LEFT JOIN users AS u ON u.id = dp.author_id
+            LEFT JOIN tasks AS t ON t.id = dp.task_id
+            WHERE dp.parent_id = $2
+              AND EXISTS (SELECT 1 FROM read_discussion_post($1, dp.id))
+            ORDER BY dp.id
+            "#,
+        )
+        .bind(actor_id)
+        .bind(parent_id)
+        .fetch_all(&mut **self.tx)
+        .await?;
+
+        Ok(rows.into_iter().map(|row| entry_from_row(row)).collect())
+    }
+}
+
+fn entry_from_row(
+    (
+        id,
+        task_id,
+        task_name,
+        author_id,
+        author_name,
+        title,
+        body,
+        parent_id,
+        created_at,
+    ): (
+        i32,
+        Option<i32>,
+        Option<String>,
+        Option<i32>,
+        Option<String>,
+        String,
+        String,
+        Option<i32>,
+        Option<chrono::NaiveDateTime>,
+    ),
+) -> DiscussionEntry {
+    DiscussionEntry {
+        id,
+        task_id,
+        task_name,
+        author_id,
+        author_name,
+        title,
+        body,
+        parent_id,
+        created_at,
     }
 }

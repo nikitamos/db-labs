@@ -60,6 +60,12 @@ pub trait UserService {
         #[extract(Path)] id: i32,
         #[extract(Query)] pagination: PageRequest
     ) -> crate::Result<Page<Task>>;
+
+    /// Role names for a user, used by the browser user screens.
+    async fn get_roles(&mut self, actor_id: i32, user_id: i32) -> crate::Result<Vec<String>>;
+
+    /// Adds a role to a user. The DB procedure enforces `write_user_roles`.
+    async fn add_role(&mut self, actor_id: i32, user_id: i32, role: String) -> crate::Result<()>;
 }
 
 pub struct SqlxUserService<'a> {
@@ -190,6 +196,27 @@ impl UserService for SqlxUserService<'_> {
             let offset = items.last().and_then(|user| user.id).unwrap_or_default();
             Ok(Page::next(offset, items, page))
         }
+    }
+
+    async fn get_roles(&mut self, actor_id: i32, user_id: i32) -> crate::Result<Vec<String>> {
+        let roles = sqlx::query_scalar::<_, String>(
+            "SELECT DISTINCT role_name::text FROM read_user_roles($1, $2) ORDER BY 1",
+        )
+        .bind(actor_id)
+        .bind(user_id)
+        .fetch_all(&mut **self.tx)
+        .await?;
+        Ok(roles)
+    }
+
+    async fn add_role(&mut self, actor_id: i32, user_id: i32, role: String) -> crate::Result<()> {
+        sqlx::query("SELECT write_user_role($1, $2, $3)")
+            .bind(actor_id)
+            .bind(user_id)
+            .bind(role)
+            .execute(&mut **self.tx)
+            .await?;
+        Ok(())
     }
 
     async fn get_tasks(&mut self, actor_id: i32, id: i32, pagination: PageRequest) -> crate::Result<Page<Task>> {

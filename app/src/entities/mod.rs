@@ -10,7 +10,7 @@ pub mod status;
 pub mod task;
 pub mod user;
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PageRequest<Oft: Ord + Default = i32> {
     pub limit: i64,
     pub offset: Oft,
@@ -94,7 +94,7 @@ impl<T, Oft: Ord + Default> Page<T, Oft> {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema, sqlx::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, sqlx::Type)]
 #[sqlx(type_name = "ProjectRole", rename_all = "lowercase")]
 #[serde(rename_all = "lowercase")]
 pub enum ProjectRole {

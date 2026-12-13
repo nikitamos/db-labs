@@ -16,6 +16,10 @@ pub trait AuthService {
     #[endpoint(ok=Json::<User>, path="/signup", method=post)]
     async fn signup(&mut self, #[extract(WithRejection<Json>)] dto: SignupDto) -> crate::Result<User>;
 
+    /// Signup followed by a session. Used by the browser signup flow so a
+    /// freshly created account immediately carries its roles in the JWT.
+    async fn signup_session(&mut self, dto: SignupDto) -> crate::Result<SessionDto>;
+
     #[endpoint(ok=Json::<SessionDto>, path="/login", method=post)]
     async fn login(&mut self, #[extract(WithRejection<Json>)] dto: SigninDto) -> crate::Result<SessionDto>;
 
@@ -42,6 +46,19 @@ impl<'a> SqlxAuthService<'a> {
             cost: if cfg!(debug_assertions) { 4 } else { 12 },
             jwt_state,
         }
+    }
+
+    /// Advisory role names for the JWT `roles` claim. The actual permission
+    /// check still happens through `authorize_for` in each DB procedure.
+    async fn fetch_roles(&mut self, user_id: i32) -> crate::Result<Vec<String>> {
+        let roles = sqlx::query_scalar::<_, String>(
+            "SELECT DISTINCT role_name::text FROM read_user_roles($1, $2) ORDER BY 1",
+        )
+        .bind(crate::ACTOR_ID)
+        .bind(user_id)
+        .fetch_all(&mut **self.tx)
+        .await?;
+        Ok(roles)
     }
 }
 
@@ -93,12 +110,25 @@ impl AuthService for SqlxAuthService<'_> {
         Ok(with!(user: password_hash = None))
     }
 
+    async fn signup_session(&mut self, dto: SignupDto) -> crate::Result<SessionDto> {
+        let identity = dto.username.clone();
+        let password = dto.password.clone();
+        self.signup(dto).await?;
+        self.login(SigninDto {
+            identity,
+            password,
+        })
+        .await
+    }
+
     async fn login(&mut self, dto: SigninDto) -> crate::Result<SessionDto> {
         let user = SqlxUserService::new(&mut *self.tx)
             .get_by_username_or_email(crate::ACTOR_ID, dto.identity)
             .await?;
         user.check_password(dto.password)?;
-        let token = self.jwt_state.generate_token(user.id.unwrap(), 6000)?;
+        let user_id = user.id.unwrap();
+        let roles = self.fetch_roles(user_id).await?;
+        let token = self.jwt_state.generate_token(user_id, roles, 6000)?;
         let session = sqlx::query_as!(
             Session,
             r#"

@@ -87,6 +87,17 @@ pub trait TaskService {
         #[extract(Path)] category: i32,
         #[extract(Query)] page: PageRequest,
     ) -> crate::Result<Page<Task>>;
+
+    /// Direct (and transitive) dependencies of a task, for the browser detail
+    /// screen. Authorization goes through `read_tasks` inside `get_list`.
+    async fn dependencies(&mut self, actor_id: i32, task_id: i32) -> crate::Result<Vec<Task>>;
+
+    /// Categories attached to a task, for the browser detail screen.
+    async fn categories(
+        &mut self,
+        actor_id: i32,
+        task_id: i32,
+    ) -> crate::Result<Vec<crate::entities::category::Category>>;
 }
 
 pub struct SqlxTaskService<'a> {
@@ -354,6 +365,80 @@ impl TaskService for SqlxTaskService<'_> {
             let last = items.last().and_then(|x| x.id).unwrap_or_default();
             Ok(Page::next(last, items, page))
         }
+    }
+
+    async fn dependencies(&mut self, actor_id: i32, task_id: i32) -> crate::Result<Vec<Task>> {
+        type Row = (
+            i32,
+            String,
+            Option<String>,
+            chrono::NaiveDateTime,
+            i32,
+            Option<i32>,
+            i32,
+        );
+        let rows: Vec<Row> = sqlx::query_as(
+            r#"
+            SELECT t.id, t.name, t.description, t.deadline,
+                   t.status, t.assignee, t.estimated_time
+            FROM read_tasks($1) AS t
+            WHERE t.id IN (
+                SELECT dependency_id FROM tasks_dependencies WHERE dependent_id = $2
+            )
+            ORDER BY t.id
+            "#,
+        )
+        .bind(actor_id)
+        .bind(task_id)
+        .fetch_all(&mut **self.tx)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|(id, name, description, deadline, status, assignee, estimated_time)| Task {
+                id: Some(id),
+                name,
+                description,
+                deadline,
+                status: Relation::from(status),
+                assignee: Relation::from(assignee),
+                estimated_time,
+            })
+            .collect())
+    }
+
+    async fn categories(
+        &mut self,
+        actor_id: i32,
+        task_id: i32,
+    ) -> crate::Result<Vec<crate::entities::category::Category>> {
+        type Row = (i32, String, i32, i32);
+        let rows: Vec<Row> = sqlx::query_as(
+            r#"
+            SELECT c.id, c.name, c.badge_color, c.urgency
+            FROM categories AS c
+            JOIN task_categories AS tc ON tc.category_id = c.id
+            WHERE tc.task_id = $2
+              AND EXISTS (SELECT 1 FROM read_task($1, $2))
+            ORDER BY c.id
+            "#,
+        )
+        .bind(actor_id)
+        .bind(task_id)
+        .fetch_all(&mut **self.tx)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, name, badge_color, urgency)| crate::entities::category::Category {
+                    id: Some(id),
+                    name,
+                    badge_color,
+                    urgency,
+                },
+            )
+            .collect())
     }
 }
 

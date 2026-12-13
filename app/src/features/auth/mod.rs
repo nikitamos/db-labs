@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 pub mod jwt;
 pub mod service;
 
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct SignupDto {
     pub email: String,
     pub username: String,

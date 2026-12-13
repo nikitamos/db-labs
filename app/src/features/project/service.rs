@@ -85,6 +85,15 @@ pub trait ProjectService {
         project_id: i32,
         user_id: i32,
     ) -> crate::Result<Option<ProjectRole>>;
+
+    /// Project members with their project role, used by the browser detail
+    /// screen. `project_with_navigation` only exposes the manager, so members
+    /// are loaded separately.
+    async fn members(
+        &mut self,
+        actor_id: i32,
+        project_id: i32,
+    ) -> crate::Result<Vec<(ProjectRole, User)>>;
 }
 
 pub struct SqlxProjectService<'a> {
@@ -284,6 +293,58 @@ impl ProjectService for SqlxProjectService<'_> {
         .fetch_optional(&mut **self.tx)
         .await?;
         Ok(role)
+    }
+
+    async fn members(
+        &mut self,
+        actor_id: i32,
+        project_id: i32,
+    ) -> crate::Result<Vec<(ProjectRole, User)>> {
+        type Row = (
+            ProjectRole,
+            i32,
+            String,
+            Option<String>,
+            String,
+            String,
+            String,
+            Option<String>,
+        );
+        let rows: Vec<Row> = sqlx::query_as(
+            r#"
+            SELECT pm.project_role, u.id, u.username, u.password_hash,
+                   u.email, u.first_name, u.second_name, u.bio
+            FROM project_members AS pm
+            JOIN users AS u ON u.id = pm.user_id
+            WHERE pm.project_id = $1
+              AND EXISTS (SELECT 1 FROM read_project($2, $1))
+            ORDER BY u.id
+            "#,
+        )
+        .bind(project_id)
+        .bind(actor_id)
+        .fetch_all(&mut **self.tx)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(
+                |(role, id, username, password_hash, email, first_name, second_name, bio)| {
+                    (
+                        role,
+                        User {
+                            id: Some(id),
+                            username,
+                            password_hash,
+                            email,
+                            first_name,
+                            second_name,
+                            bio,
+                        },
+                    )
+                },
+            )
+            .collect())
     }
 
     async fn delete_project(&mut self, actor_id: i32, id: i32) -> crate::Result<()> {

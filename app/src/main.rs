@@ -119,7 +119,7 @@ async fn main() {
     let transform = TransformOpenApi::new(&mut api);
     let _ = add_security(transform);
 
-    let app = ApiRouter::new()
+    let api_router = ApiRouter::new()
         .merge(app::features::maintenance::routes())
         .nest(
             "/category",
@@ -154,8 +154,14 @@ async fn main() {
         .route("/api.json", get(serve_api))
         .route("/ffff", get(multiple))
         .route("/docs", Scalar::new("/api.json").axum_route())
+        .finish_api(&mut api);
+
+    // The REST router keeps its JSON errors and stays out of the SSR error
+    // mapping. The browser router is merged on top as a plain Axum router.
+    let app: axum::Router<AppState> = api_router.into();
+    let app = app
+        .merge(app::web::routes())
         .layer(TraceLayer::new_for_http())
-        .finish_api(&mut api)
         .layer(Extension(api))
         .with_state(state);
 

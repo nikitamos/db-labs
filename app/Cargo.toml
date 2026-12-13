@@ -51,3 +51,4 @@ aide = { version = "0.15.1", features = [
 schemars = { version = "0.9", features = ["chrono04"] }
 jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
 indexmap = "2.14.2"
+maud = { version = "0.27", features = ["axum"] }
